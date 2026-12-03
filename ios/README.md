@@ -19,7 +19,15 @@ so transcript rows are untouched), and exports the session as JSON through the
 Files save panel (Markdown export stays web-only). Session lists support machine filtering, pinning, rename and
 archive (active) or reopen/delete (inactive), from the row's context menu or the
 chat's … menu; sending to an inactive session or reopening it can resume it and
-migrate the draft/navigation when the returned session ID changes.
+migrate the draft/navigation when the returned session ID changes. Spawned peer
+sessions (`metadata.groupLeaderId`) nest under their leader, folded by default
+(persisted per hub and namespace). The leader's detail line carries the member
+summary (`2 members · 1 waiting · 1 working`); tapping it unfolds the members as
+ordinary session rows indented under the leader. Search/filter
+auto-expands groups and ranks leaders by their best member; **Dissolve group** in
+the leader's context menu archives members before the leader, with
+unconfirmed-archive retry persistence. In-chat `/sessions/<id>`
+citations also open the referenced session directly.
 
 Agent-displayed media (`display_image`, `display_video`, `display_media`) uses
 MIME-based cards: images load automatically, while video, audio and other files
@@ -31,7 +39,8 @@ the authenticated hub API, then private temporary files with a bounded per-chat
 cache; the generated-media endpoint must still be available when first loading.
 
 Model, permission and Codex collaboration controls follow the session's agent/capabilities;
-usage/storage require the owner namespace. See the [native app guide](../docs/guide/native-apps.md)
+usage/storage require the owner namespace. Settings → Usage shows session totals
+and CLI account quotas reported by online runners. See the [native app guide](../docs/guide/native-apps.md)
 for platform differences, web-only features and everyday use.
 
 ## Requirements
