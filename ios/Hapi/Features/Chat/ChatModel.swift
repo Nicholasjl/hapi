@@ -41,6 +41,13 @@ final class ChatModel {
     // MARK: Published render state
 
     private(set) var blocks: [VisibleChatBlock] = []
+    /// Tracks `blocks.isEmpty` separately so `ChatView.body` does not observe
+    /// every streaming block update just to choose between empty/transcript state.
+    private(set) var isEmptyBlocks = true
+    /// Prebuilt message/group rows (with footers attached) updated only when
+    /// `blocks` or `streamingBlockIds` change, avoiding main-thread footer
+    /// construction during scroll/viewport state updates.
+    private(set) var transcriptMessageRows: [TranscriptRow] = []
     private(set) var header: ChatHeaderUI
     /// Workspace root, for path display in tool cards.
     private(set) var basePath: String?
@@ -64,6 +71,10 @@ final class ChatModel {
     private(set) var todos: [TodoItem] = []
     /// Best-effort uncommitted git diff totals for the composer track bar.
     private(set) var gitDiffStats: SessionGitDiffStats?
+    /// Skills reported by `GET /api/sessions/:id/skills` for the composer picker.
+    private(set) var skills: [SkillSummary] = []
+    /// Primary linked GitHub PR status chip (`GET /api/sessions/:id/external-refs`).
+    private(set) var primaryPr: PrChipDisplay?
     /// Spawned peer sessions whose `groupLeaderId` points to this session.
     var groupMembers: [SessionSummary] {
         hub.sessionStore.sessions.filter { $0.metadata?.groupLeaderId == sessionId }
@@ -162,6 +173,16 @@ final class ChatModel {
         }
     }
 
+    /// Early-exit check used by the toolbar menu to avoid allocating all
+    /// `historyPointMessages` on every menu render.
+    var hasHistoryPointMessages: Bool {
+        blocks.reversed().contains { visible in
+            guard case .block(.userText(let message)) = visible else { return false }
+            let actions = interactor.historyActions(forMessageLocalId: message.localId)
+            return actions.fork || actions.rewind
+        }
+    }
+
     /// `GET /api/features` `inputTranslation.available` (false until loaded
     /// or on an older hub). The menu toggle also shows while the session's
     /// translation is already on, so it can always be turned off.
@@ -177,6 +198,31 @@ final class ChatModel {
     var sessionIsActive: Bool? {
         hub.sessionStore.detail(for: sessionId)?.active
             ?? hub.sessionStore.sessions.first { $0.id == sessionId }?.active
+    }
+
+    /// Machine hosting this session, used to scope the context-sheet quotas card.
+    var sessionMachineId: String? {
+        hub.sessionStore.detail(for: sessionId)?.metadata?.machineId
+            ?? hub.sessionStore.sessions.first { $0.id == sessionId }?.metadata?.machineId
+    }
+
+    /// Interactive shell terminal support (mirrors web `isRemoteTerminalSupported`
+    /// gated on an active session).
+    var canOpenShellTerminal: Bool {
+        guard sessionIsActive == true else { return false }
+        return hub.sessionStore.detail(for: sessionId)?.metadata?.capabilities?.terminal ?? true
+    }
+
+    /// Live Agent PTY terminal support (active PTY sessions only; mirrors web
+    /// `SessionChat`'s `metadata?.startingMode === 'pty' && session.active`).
+    var canViewAgentTerminal: Bool {
+        guard sessionIsActive == true else { return false }
+        return hub.sessionStore.detail(for: sessionId)?.metadata?.startingMode == .pty
+    }
+
+    /// Whether the Terminal action should be offered for this session.
+    var canOpenTerminal: Bool {
+        canOpenShellTerminal || canViewAgentTerminal
     }
 
     // MARK: Wiring
@@ -200,6 +246,8 @@ final class ChatModel {
     @ObservationIgnored let presentationState = ChatPresentationState()
     @ObservationIgnored let markdownCache = MarkdownRenderCache()
     @ObservationIgnored private var previousMarkdownSources: Set<String> = []
+    @ObservationIgnored private var lastFooterBlocks: [VisibleChatBlock] = []
+    @ObservationIgnored private var cachedFooters: [String: MessageFooter] = [:]
     /// Authed thumbnail/viewer loader for scratchlist attachments (A-M4b).
     @ObservationIgnored let scratchlistAttachments: ScratchlistAttachmentLoader
 
@@ -207,6 +255,8 @@ final class ChatModel {
     var scratchlist: ScratchlistStore { hub.scratchlist }
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var gitDiffTask: Task<Void, Never>?
+    @ObservationIgnored private var skillsTask: Task<Void, Never>?
+    @ObservationIgnored private var externalRefsTask: Task<Void, Never>?
     @ObservationIgnored private var fallbackThinkingStartedAtMs: Int?
 
     @ObservationIgnored private var windowState: MessageWindowState?
@@ -339,6 +389,12 @@ final class ChatModel {
             switch event {
             case .transcribed(let text):
                 self.interactor.appendDictatedText(text)
+            case .transcribedAndSend(let text):
+                self.interactor.appendDictatedText(text)
+                if self.interactor.composerDestination == .chat,
+                   !self.interactor.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.interactor.sendMessage()
+                }
             case .noProvider:
                 self.showNotice(String(localized: "No transcription provider configured on hub"))
             case .error(let message):
@@ -352,6 +408,10 @@ final class ChatModel {
         chat.onSessionRemoved = { [weak self] in
             self?.toolInspection.invalidate()
             self?.blocks = []
+            self?.isEmptyBlocks = true
+            self?.transcriptMessageRows = []
+            self?.lastFooterBlocks = []
+            self?.cachedFooters = [:]
             self?.isInitialLoading = false
             self?.hasMore = false
         }
@@ -372,6 +432,8 @@ final class ChatModel {
             }
             await self.loadDetail()
             self.refreshGitDiffStats()
+            self.refreshSkills()
+            self.refreshExternalRefs()
         }
     }
 
@@ -386,6 +448,10 @@ final class ChatModel {
         pipelineTask = nil
         gitDiffTask?.cancel()
         gitDiffTask = nil
+        skillsTask?.cancel()
+        skillsTask = nil
+        externalRefsTask?.cancel()
+        externalRefsTask = nil
         cancelHistory()
         jumpTask?.cancel()
         jumpTask = nil
@@ -421,6 +487,39 @@ final class ChatModel {
             let staged = NumstatParser.parse(stagedOk ? (stagedResponse?.stdout ?? "") : "")
             let combined = SessionGitDiffStats.combine(unstaged: unstaged, staged: staged)
             self.gitDiffStats = combined.hasChanges ? combined : nil
+        }
+    }
+
+    private func refreshSkills() {
+        skillsTask?.cancel()
+        let api = hub.api
+        let id = sessionId
+        skillsTask = Task { [weak self] in
+            guard let response = try? await api.skills(sessionId: id),
+                  !Task.isCancelled,
+                  let self,
+                  response.success else { return }
+            let loaded = (response.skills ?? []).sorted {
+                $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
+            if self.skills != loaded {
+                self.skills = loaded
+            }
+        }
+    }
+
+    func refreshExternalRefs() {
+        externalRefsTask?.cancel()
+        let api = hub.api
+        let id = sessionId
+        externalRefsTask = Task { [weak self] in
+            guard let refs = try? await api.sessionExternalRefs(sessionId: id),
+                  !Task.isCancelled,
+                  let self else { return }
+            let next = PrChipDisplay.primary(from: refs)
+            if self.primaryPr != next {
+                self.primaryPr = next
+            }
         }
     }
 
@@ -474,9 +573,14 @@ final class ChatModel {
         let followsTail = isInspectingContent ? false : followsTail
         let needsOlder = isInspectingContent ? false : needsOlder
         let changedMode = self.followsTail != followsTail
-        self.followsTail = followsTail
+        if changedMode {
+            self.followsTail = followsTail
+        }
         if !followsTail { displayedReadRevision = nil }
-        self.isAwayFromBottom = !followsTail && isAwayFromBottom
+        let nextAway = !followsTail && isAwayFromBottom
+        if self.isAwayFromBottom != nextAway {
+            self.isAwayFromBottom = nextAway
+        }
         viewportNeedsOlder = needsOlder
         if changedMode, !isJumpingToLatest, let controller = chat.windowController {
             if followsTail && hasTrimmedTail { jumpToLatest(); return }
@@ -696,9 +800,18 @@ final class ChatModel {
                     streaming: streamingEntries
                 )
                 previousMarkdownSources = settledSources
+                let footers: [String: MessageFooter]
+                if visible != lastFooterBlocks {
+                    footers = await Task.detached(priority: .userInitiated) {
+                        buildMessageFooters(visible)
+                    }.value
+                } else {
+                    footers = cachedFooters
+                }
                 guard !Task.isCancelled else { return }
                 apply(
                     visible,
+                    footers: footers,
                     latestUsage: output.latestUsage,
                     window: window,
                     detail: detail,
@@ -720,6 +833,7 @@ final class ChatModel {
 
     private func apply(
         _ visible: [VisibleChatBlock],
+        footers: [String: MessageFooter],
         latestUsage: LatestUsage?,
         window: MessageWindowState,
         detail: Session?,
@@ -729,7 +843,8 @@ final class ChatModel {
     ) {
         guard !chat.isRemoved else { return }
         let wasThinking = header.thinking
-        if streamingBlockIds != streamingIds {
+        let streamingChanged = streamingBlockIds != streamingIds
+        if streamingChanged {
             streamingBlockIds = streamingIds
         }
         if let previousEpoch = lastEpoch, let epoch = window.epoch, previousEpoch != epoch {
@@ -741,8 +856,11 @@ final class ChatModel {
         if let epoch = window.epoch { lastEpoch = epoch }
         // Session/machine status events can arrive without new messages.
         // Do not invalidate the entire lazy transcript for identical output.
-        if blocks != visible {
+        let blocksChanged = blocks != visible
+        if blocksChanged {
             blocks = visible
+            lastFooterBlocks = visible
+            cachedFooters = footers
             toolInspection.update(visible)
             var liveIDs = Set<String>()
             func collect(_ block: ChatBlock) {
@@ -762,29 +880,54 @@ final class ChatModel {
             }
             presentationState.prune(to: liveIDs)
         }
-        header = Self.buildHeader(
+        if blocksChanged || streamingChanged {
+            var nextRows: [TranscriptRow] = []
+            nextRows.reserveCapacity(visible.count)
+            for block in visible {
+                let row: TranscriptRow = if case .toolGroup(let group) = block {
+                    .group(ToolGroupPresentation(group))
+                } else {
+                    .message(block, isStreaming: streamingIds.contains(block.stableId))
+                }
+                nextRows.append(footers[block.stableId].map { TranscriptRow.withActions(row, $0) } ?? row)
+            }
+            if transcriptMessageRows != nextRows {
+                transcriptMessageRows = nextRows
+            }
+        }
+        let nextHeader = Self.buildHeader(
             sessionId: sessionId,
             detail: detail,
             summary: summary,
             machines: machines
         )
+        if header != nextHeader {
+            header = nextHeader
+        }
         if header.thinking {
             let serverStart = detail?.activeTurnStartedAt
                 ?? (detail?.thinkingAt ?? 0 > 0 ? detail?.thinkingAt : nil)
+            let nextStart: Int?
             if let serverStart, serverStart > 0 {
                 fallbackThinkingStartedAtMs = serverStart
-                activeTurnStartedAtMs = serverStart
+                nextStart = serverStart
             } else {
                 if fallbackThinkingStartedAtMs == nil {
                     fallbackThinkingStartedAtMs = Int(Date().timeIntervalSince1970 * 1000)
                 }
-                activeTurnStartedAtMs = fallbackThinkingStartedAtMs
+                nextStart = fallbackThinkingStartedAtMs
+            }
+            if activeTurnStartedAtMs != nextStart {
+                activeTurnStartedAtMs = nextStart
             }
         } else {
             fallbackThinkingStartedAtMs = nil
-            activeTurnStartedAtMs = nil
+            if activeTurnStartedAtMs != nil {
+                activeTurnStartedAtMs = nil
+            }
             if wasThinking {
                 refreshGitDiffStats()
+                refreshExternalRefs()
             }
         }
         let nextMetrics = ContextWindowMetrics.resolve(
@@ -799,26 +942,31 @@ final class ChatModel {
         if todos != nextTodos {
             todos = nextTodos
         }
-        basePath = detail?.metadata?.path ?? summary?.metadata?.path
-        hasMore = window.hasMore
+        let nextBasePath = detail?.metadata?.path ?? summary?.metadata?.path
+        if basePath != nextBasePath { basePath = nextBasePath }
+        if hasMore != window.hasMore { hasMore = window.hasMore }
         historyPaging.refreshAvailability(hasMore: hasMore)
-        isLoadingOlder = window.isLoadingMore
-        isSyncingTail = window.isSyncingTail
-        warning = window.warning
-        tailRevision = window.tailRevision
-        historyVersion = window.historyVersion
-        hasTrimmedTail = window.requiresLatestReset
+        if isLoadingOlder != window.isLoadingMore { isLoadingOlder = window.isLoadingMore }
+        if isSyncingTail != window.isSyncingTail { isSyncingTail = window.isSyncingTail }
+        if warning != window.warning { warning = window.warning }
+        if tailRevision != window.tailRevision { tailRevision = window.tailRevision }
+        if historyVersion != window.historyVersion { historyVersion = window.historyVersion }
+        if hasTrimmedTail != window.requiresLatestReset { hasTrimmedTail = window.requiresLatestReset }
         scheduleHistoryPump()
 
         let isEmpty = visible.isEmpty
+        if isEmptyBlocks != isEmpty { isEmptyBlocks = isEmpty }
         // syncGeneration 0 = no tail sync has even begun (the moment between
         // open and syncTail) — still "loading", never a flash of empty state.
         let syncSettled = !window.isSyncingTail && window.syncGeneration > 0
-        isInitialLoading = isEmpty && !syncSettled && window.warning == nil
-        loadFailed = isEmpty && syncSettled && (window.warning != nil || detailLoadFailed)
+        let nextInitialLoading = isEmpty && !syncSettled && window.warning == nil
+        if isInitialLoading != nextInitialLoading { isInitialLoading = nextInitialLoading }
+        let nextLoadFailed = isEmpty && syncSettled && (window.warning != nil || detailLoadFailed)
+        if loadFailed != nextLoadFailed { loadFailed = nextLoadFailed }
 
-        readThroughRevision = window.readThroughRevision
-        renderedReadState = SessionReadState.merge(detail?.readState, summary?.readState)
+        if readThroughRevision != window.readThroughRevision { readThroughRevision = window.readThroughRevision }
+        let nextReadState = SessionReadState.merge(detail?.readState, summary?.readState)
+        if renderedReadState != nextReadState { renderedReadState = nextReadState }
     }
 
     // MARK: - Header derivation (Android `buildHeader` port)
