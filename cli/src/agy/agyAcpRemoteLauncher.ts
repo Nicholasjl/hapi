@@ -72,9 +72,9 @@ import { readAgyConversationTitle } from './agyNativeTitle';
 import {
     QUESTION_TOOL_NAME,
     agyQuestionContent,
+    asQuestionCard,
     parseAgyQuestionForm,
-    questionCardInput,
-    questionCardInputFromToolCall
+    questionCardInput
 } from './agyQuestion';
 
 export { addAgyUsage };
@@ -242,17 +242,6 @@ export function resolveAgyHapiMcpAutoApproval(
         }
     }
     return null;
-}
-
-/** agy's ask_question tool call (titled "Run ask_question"), as the question card. */
-function asQuestionCard(message: AgentMessage): { message: AgentMessage; shownLabels: string[][] | null } {
-    if (message.type !== 'tool_call' || !/\bask_question\b/.test(message.name)) return { message, shownLabels: null };
-    const input = questionCardInputFromToolCall(message.input);
-    if (!input) return { message, shownLabels: null };
-    return {
-        message: { ...message, name: QUESTION_TOOL_NAME, input },
-        shownLabels: input.questions.map((question) => question.options.map((option) => option.label))
-    };
 }
 
 /** agy acp did not come up; the caller may fall back to another transport. */
@@ -1250,6 +1239,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             }
 
             const sessionMeta = this.sessionMetaForBackend(backend);
+            const isImportedSession = session.client.getMetadata?.()?.agyImportedAt != null;
+            if (isImportedSession && !resumeSessionId) {
+                throw new Error('Imported Antigravity session is missing its native conversation ID');
+            }
             let acpSessionId: string | null = null;
             if (resumeSessionId) {
                 const supportsResume = backend.supportsSessionResume();
@@ -1263,9 +1256,13 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                         mcpServers: this.acpMcpServers,
                         ...(sessionMeta ? { meta: sessionMeta } : {})
                     }, { signal });
+                    if (isImportedSession && acpSessionId !== resumeSessionId) {
+                        throw new Error('Antigravity did not resume the imported conversation');
+                    }
                 } catch (error) {
                     if (supportsResume) await this.checkStartSignIn(error, signal, freshRetry);
                     if (this.shouldExit || signal.aborted) throw error;
+                    if (isImportedSession) throw error;
                     logger.warn('[agy-acp] resume failed, starting a new conversation', error);
                     session.sendSessionEvent({
                         type: 'message',

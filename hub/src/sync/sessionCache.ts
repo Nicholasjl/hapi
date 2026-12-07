@@ -3041,7 +3041,7 @@ export class SessionCache {
         metadata: NonNullable<Session['metadata']>
     ): { field: AgentSessionIdField; value: string; dedupeKey: string; machineId?: string } | null {
         const scoped = (field: AgentSessionIdField, value: string) => {
-            const machineScoped = field === 'piSessionId' || field === 'opencodeSessionId'
+            const machineScoped = field === 'piSessionId' || field === 'opencodeSessionId' || field === 'agySessionId'
             return {
                 field,
                 value,
@@ -3121,7 +3121,7 @@ export class SessionCache {
                 const passSession = currentSession ?? session
                 const passMetadata = currentSession?.metadata ?? session.metadata
                 const candidates: { id: string; session: Session }[] = []
-                const machineScoped = agentId.field === 'piSessionId' || agentId.field === 'opencodeSessionId'
+                const machineScoped = agentId.field === 'piSessionId' || agentId.field === 'opencodeSessionId' || agentId.field === 'agySessionId'
                 const matchesAgentId = (meta: NonNullable<Session['metadata']>) => {
                     if (agentId.field === 'dshSessionId') {
                         return agentId.machineId !== undefined
