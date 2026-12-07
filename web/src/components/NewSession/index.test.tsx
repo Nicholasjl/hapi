@@ -1162,8 +1162,7 @@ describe('NewSession launch preferences', () => {
         mocks.hermesModels = [{ modelId: model, name: 'Hermes model' }]
         mocks.spawnSession.mockResolvedValue({ type: 'success', sessionId: 'hermes-session' })
         savePreferredLaunchSettings('machine-1', 'hermes', {
-            model: source === 'removed' ? 'removed-model' : source === 'draft' ? 'auto' : model,
-            cursorSelectedBase: 'auto', effort: 'auto', modelReasoningEffort: 'default'
+            effort: 'auto', modelReasoningEffort: 'default'
         })
         if (source === 'draft') {
             saveNewSessionFormDraft({
@@ -1173,7 +1172,10 @@ describe('NewSession launch preferences', () => {
                 grokPermissionMode: 'default', sessionType: 'simple', worktreeName: ''
             })
         }
-        renderWithQuery(<NewSession api={api} machines={[machine]} initialMachineId="machine-1" initialDirectory="C:\\repo" onSuccess={mocks.onSuccess} onCancel={() => {}} />)
+        renderWithQuery(
+            <NewSession api={api} machines={[machine]} initialMachineId="machine-1" initialDirectory="C:\\repo" onSuccess={mocks.onSuccess} onCancel={() => {}} />,
+            source === 'draft' ? undefined : { models: { hermes: source === 'removed' ? 'removed-model' : model } }
+        )
         const expected = source === 'removed' ? undefined : model
         await waitFor(() => expect(screen.getByTestId('model')).toHaveTextContent(expected ?? 'auto'))
         await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
@@ -1511,7 +1513,7 @@ describe('NewSession launch preferences', () => {
             { modelId: 'gemini-3.6-flash-low', name: 'Gemini 3.6 Flash (Low)' },
             { modelId: 'gemini-3.6-flash-high', name: 'Gemini 3.6 Flash (High)' }
         ]
-        savePreferredLaunchSettings('machine-1', 'agy', { model: 'gemini-3.6-flash-high', cursorSelectedBase: 'auto', effort: 'high', modelReasoningEffort: 'default' })
+        savePreferredLaunchSettings('machine-1', 'agy', { effort: 'high', modelReasoningEffort: 'default' })
         const calls: string[] = []
         const agyApi = {
             getAgySessions: vi.fn().mockResolvedValue({
@@ -1560,7 +1562,8 @@ describe('NewSession launch preferences', () => {
                 initialDirectory="C:\\repo"
                 onSuccess={mocks.onSuccess}
                 onCancel={() => {}}
-            />
+            />,
+            { models: { agy: 'gemini-3.6-flash-high' } }
         )
 
         fireEvent.click(screen.getByTestId('permission-mode-plan'))

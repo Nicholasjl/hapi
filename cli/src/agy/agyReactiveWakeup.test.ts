@@ -35,6 +35,11 @@ import {
     type AgyTranscriptStep
 } from './agyReactiveWakeup';
 
+vi.mock('@/modules/common/agyModels', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@/modules/common/agyModels')>();
+    return { ...actual, probeAgySignIn: vi.fn(async () => 'unknown' as const) };
+});
+
 const wakeupMcpBridgeHarness = vi.hoisted(() => ({
     stop: vi.fn(),
     mcpServers: {

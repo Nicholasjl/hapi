@@ -3058,6 +3058,7 @@ export class SessionCache {
             return {
                 field: 'dshSessionId',
                 value: identity.sessionId,
+                machineScoped: true,
                 dedupeKey: JSON.stringify([identity.machineId, identity.sessionId]),
                 machineId: identity.machineId
             }
