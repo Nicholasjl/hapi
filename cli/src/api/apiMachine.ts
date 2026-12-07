@@ -57,6 +57,10 @@ import {
     type ListDshModelsForMachineResponse
 } from '../modules/common/dshModels'
 import {
+    listHermesModelsForMachine,
+    type ListHermesModelsForMachineResponse
+} from '../modules/common/hermesModels'
+import {
     listCopilotModelsForCwd,
     type ListCopilotModelsForCwdRequest,
     type ListCopilotModelsForCwdResponse
@@ -432,6 +436,13 @@ export class ApiMachineClient {
             }
         )
 
+        this.rpcHandlerManager.registerHandler<undefined, ListHermesModelsForMachineResponse>(
+            RPC_METHODS.ListHermesModelsForMachine,
+            async () => {
+                return await listHermesModelsForMachine()
+            }
+        )
+
         this.rpcHandlerManager.registerHandler<ListCopilotModelsForCwdRequest, ListCopilotModelsForCwdResponse>(
             RPC_METHODS.ListCopilotModelsForCwd,
             async (params) => {
@@ -696,6 +707,7 @@ export class ApiMachineClient {
                         errorMessage: result.errorMessage,
                         code: result.code,
                         agent: result.agent,
+                        ...(result.childStarted === false ? { childStarted: false } : {}),
                     }
             }
         })

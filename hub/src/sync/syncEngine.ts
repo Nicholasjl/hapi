@@ -78,6 +78,7 @@ import {
     type RpcListOpencodeModelVariantsResponse,
     type RpcListGrokModelsResponse,
     type RpcListDshModelsResponse,
+    type RpcListHermesModelsResponse,
     type RpcListCopilotModelsResponse,
     type RpcListKimiModelsResponse,
     type RpcListGrokReasoningEffortOptionsResponse,
@@ -107,6 +108,7 @@ import { getSettingsFile, readSettingsOrThrowCached } from '../config/settings'
 
 type PiResumeAttempt = NonNullable<NonNullable<Session['metadata']>['piResumeAttempt']>
 type PtyResumeAttempt = NonNullable<NonNullable<Session['metadata']>['ptyResumeAttempt']>
+type HermesResumeAttempt = NonNullable<NonNullable<Session['metadata']>['hermesResumeAttempt']>
 
 export type { Session, SyncEvent } from '@hapi/protocol/types'
 export type { Machine } from './machineCache'
@@ -128,6 +130,7 @@ export type {
     RpcListOpencodeModelVariantsResponse,
     RpcListGrokModelsResponse,
     RpcListDshModelsResponse,
+    RpcListHermesModelsResponse,
     RpcListCopilotModelsResponse,
     RpcListKimiModelsResponse,
     RpcListGrokReasoningEffortOptionsResponse,
@@ -274,6 +277,10 @@ export class SyncEngine {
     private readonly piResumeQuarantinedIds = new Set<string>()
     /** Unexpected version-skew temp child -> original row whose retry is blocked until child ends. */
     private readonly piUnexpectedTempOriginalIds = new Map<string, string>()
+    /** Same-ID Hermes rows with a native resume currently in flight. */
+    private readonly hermesResumeInFlightIds = new Set<string>()
+    /** Hermes rows kept fail-closed after a metadata write/clear failure or unconfirmed child stop. */
+    private readonly hermesResumeQuarantinedIds = new Set<string>()
     /** Serialize scratchlist uploads per session so disk-byte caps cannot race. */
     private readonly scratchlistUploadTails = new Map<string, Promise<unknown>>()
     /** Coalesce duplicate clear requests so retries cannot spawn two fresh sessions. */
@@ -1025,6 +1032,13 @@ export class SyncEngine {
             }
         }
         this.sessionReadyIds.add(payload.sid)
+        if (session?.metadata?.hermesResumeAttempt) {
+            void this.writeHermesResumeAttempt(payload.sid, session.namespace, null)
+                .then(() => {
+                    this.hermesResumeQuarantinedIds.delete(payload.sid)
+                })
+                .catch(() => {})
+        }
         if (session?.active && session.metadata?.codexResumePending
             && session.metadata.codexResumePending.nativeSessionId === session.metadata.codexSessionId) {
             this.writeCodexResumePending(session.id, session.namespace, undefined)
@@ -1190,11 +1204,13 @@ export class SyncEngine {
         }
         const ownsPiAttempt = before?.metadata?.piResumeAttempt !== undefined
         const ownsPtyAttempt = before?.metadata?.ptyResumeAttempt !== undefined
+        const ownsHermesAttempt = before?.metadata?.hermesResumeAttempt !== undefined
         const isPiAttemptChild = this.sessionCache.getSessions().some(
             (session) => session.metadata?.piResumeAttempt?.childSessionId === payload.sid
         )
         const restorePiArchive = ownsPiAttempt && !this.sessionReadyIds.has(payload.sid)
         const restorePtyArchive = ownsPtyAttempt && !this.sessionReadyIds.has(payload.sid)
+        const restoreHermesArchive = ownsHermesAttempt && !this.sessionReadyIds.has(payload.sid)
         const isCursorAcp = before?.metadata?.flavor === 'cursor'
             && before.metadata.cursorSessionProtocol === 'acp'
         const shouldRetryDedup = !ownsPiAttempt && !isPiAttemptChild && (!isCursorAcp || this.sessionReadyIds.has(payload.sid))
@@ -1226,6 +1242,7 @@ export class SyncEngine {
             this.triggerDedupIfNeeded(payload.sid)
         }
         this.sessionReadyIds.delete(payload.sid)
+        this.hermesResumeQuarantinedIds.delete(payload.sid)
         this.piResumeQuarantinedIds.delete(payload.sid)
         this.piUnexpectedTempOriginalIds.delete(payload.sid)
         if (ownsPiAttempt || isPiAttemptChild) {
@@ -1233,6 +1250,9 @@ export class SyncEngine {
         }
         if (ownsPtyAttempt) {
             void this.writePtyResumeAttempt(payload.sid, before!.namespace, null, restorePtyArchive).catch(() => {})
+        }
+        if (ownsHermesAttempt) {
+            void this.writeHermesResumeAttempt(payload.sid, before!.namespace, null, restoreHermesArchive).catch(() => {})
         }
 
         // Notify agent-terminal subscribers so the web UI shows a clear
@@ -5171,6 +5191,7 @@ export class SyncEngine {
         if (flavor === 'agy') return metadata.agySessionId ?? null
         if (flavor === 'cursor') return metadata.cursorSessionId ?? null
         if (flavor === 'kimi') return metadata.kimiSessionId ?? null
+        if (flavor === 'hermes') return metadata.hermesSessionId ?? null
         if (flavor === 'copilot') return metadata.copilotSessionId ?? null
         if (flavor === 'pi') return metadata.piSessionId ?? null
         // Current DSH ACP profiles resume persisted sessions through their
@@ -5701,6 +5722,28 @@ export class SyncEngine {
             this.ptyResumeQuarantinedIds.delete(access.sessionId)
             initialSession = this.sessionCache.getSessionByNamespace(access.sessionId, namespace) ?? initialSession
         }
+        if (this.hermesResumeInFlightIds.has(access.sessionId)) {
+            return { type: 'error', message: 'Hermes resume is already in progress', code: 'resume_failed' }
+        }
+        if (
+            this.hermesResumeQuarantinedIds.has(access.sessionId)
+            && !initialSession.metadata?.hermesResumeAttempt
+        ) {
+            return { type: 'error', message: 'Hermes resume cleanup is incomplete', code: 'resume_failed', rollbackSafe: false }
+        }
+        if (initialSession.metadata?.hermesResumeAttempt) {
+            const reconciled = await this.reconcilePersistedHermesResumeAttempt(initialSession, { allowUnknownWhenInactive: true })
+            if (!reconciled) {
+                return {
+                    type: 'error',
+                    message: 'Hermes native resume timed out and the child is still active',
+                    code: 'resume_failed',
+                    rollbackSafe: false,
+                }
+            }
+            this.hermesResumeQuarantinedIds.delete(access.sessionId)
+            initialSession = this.sessionCache.getSessionByNamespace(access.sessionId, namespace) ?? initialSession
+        }
         if (initialSession.active) {
             if (initialSession.metadata?.agyImportedAt != null && !this.sessionReadyIds.has(access.sessionId)) {
                 return { type: 'error', message: 'Antigravity has not confirmed native resume yet', code: 'resume_failed' }
@@ -5744,7 +5787,7 @@ export class SyncEngine {
             namespace,
             {
                 strictMachineId: flavor === 'cursor'
-                    || ((flavor === 'pi' || flavor === 'opencode' || flavor === 'dsh' || flavor === 'agy') && resumeToken !== undefined)
+                    || ((flavor === 'pi' || flavor === 'opencode' || flavor === 'dsh' || flavor === 'agy' || flavor === 'hermes') && resumeToken !== undefined)
             }
         )
         if (!targetMachine) {
@@ -5764,6 +5807,7 @@ export class SyncEngine {
         }
 
         const requiresPiNativeReady = flavor === 'pi' && resumeToken !== undefined
+        const requiresHermesNativeReady = flavor === 'hermes' && resumeToken !== undefined
         if (requiresPiNativeReady) {
             if (this.isPiResumeBlocked(access.sessionId)) {
                 return { type: 'error', message: 'Pi resume is already in progress', code: 'resume_failed' }
@@ -5859,12 +5903,42 @@ export class SyncEngine {
             // replacement process's readiness barrier.
             this.sessionReadyIds.delete(access.sessionId)
         }
+        const hermesArchiveSnapshot = requiresHermesNativeReady
+            ? {
+                lifecycleState: metadata.lifecycleState,
+                lifecycleStateSince: metadata.lifecycleStateSince,
+                archivedBy: metadata.archivedBy,
+                archiveReason: metadata.archiveReason,
+            }
+            : undefined
+        if (requiresHermesNativeReady) {
+            if (this.hermesResumeInFlightIds.has(access.sessionId)) {
+                return { type: 'error', message: 'Hermes resume is already in progress', code: 'resume_failed' }
+            }
+            this.hermesResumeInFlightIds.add(access.sessionId)
+            // Persist `preparing` before archive clear so a hub crash before
+            // spawn dispatch can distinguish no-child-started from an unconfirmed
+            // spawned child.
+            try {
+                await this.writeHermesResumeAttempt(access.sessionId, namespace, {
+                    state: 'preparing',
+                    machineId: targetMachine.id,
+                    startedAt: Date.now(),
+                    archiveSnapshot: hermesArchiveSnapshot,
+                })
+            } catch {
+                this.hermesResumeInFlightIds.delete(access.sessionId)
+                return { type: 'error', message: 'Failed to record Hermes resume attempt', code: 'resume_failed' }
+            }
+            this.sessionReadyIds.delete(access.sessionId)
+        }
         let piResumeSucceeded = false
         let ptyResumeSucceeded = false
+        let hermesResumeSucceeded = false
         try {
             // #1911 M1: clear archived lifecycle immediately before spawn so the
-            // CLI is not refused / cannot CAS-resurrect. Pi/PTY attempt rows
-            // above already captured archiveSnapshot while the row was archived.
+            // CLI is not refused / cannot CAS-resurrect. Pi/PTY/Hermes attempt
+            // rows above already captured archiveSnapshot while archived.
             const liveBeforeSpawn = this.sessionCache.getSessionByNamespace(access.sessionId, namespace)
                 ?? this.sessionCache.refreshSession(access.sessionId)
             if (liveBeforeSpawn?.metadata?.lifecycleState === 'archived') {
@@ -5875,7 +5949,18 @@ export class SyncEngine {
                     return { type: 'error', message, code: 'resume_failed' }
                 }
             }
-
+            if (requiresHermesNativeReady) {
+                try {
+                    await this.writeHermesResumeAttempt(access.sessionId, namespace, {
+                        state: 'resuming',
+                        machineId: targetMachine.id,
+                        startedAt: Date.now(),
+                        archiveSnapshot: hermesArchiveSnapshot,
+                    })
+                } catch {
+                    return { type: 'error', message: 'Failed to record Hermes resume attempt', code: 'resume_failed' }
+                }
+            }
             if (flavor === 'codex' && resumeToken) {
                 this.sessionReadyIds.delete(access.sessionId)
                 this.writeCodexResumePending(access.sessionId, namespace, { machineId: targetMachine.id, nativeSessionId: resumeToken })
@@ -5912,6 +5997,21 @@ export class SyncEngine {
                     )
                     if (!stopped) {
                         await this.quarantinePiResume(access.sessionId, namespace, targetMachine.id)
+                        return {
+                            type: 'error',
+                            message: spawnResult.message,
+                            code: 'resume_failed',
+                            rollbackSafe: false,
+                        }
+                    }
+                }
+                if (requiresHermesNativeReady && spawnResult.childStarted !== false) {
+                    const current = this.sessionCache.getSessionByNamespace(access.sessionId, namespace)
+                    const stopped = current
+                        ? await this.reconcilePersistedHermesResumeAttempt(current, { allowUnknownWhenInactive: false })
+                        : false
+                    if (!stopped) {
+                        await this.quarantineHermesResume(access.sessionId, namespace, targetMachine.id)
                         return {
                             type: 'error',
                             message: spawnResult.message,
@@ -5978,6 +6078,16 @@ export class SyncEngine {
                         }
                     }
                 }
+                if (requiresHermesNativeReady) {
+                    const current = this.sessionCache.getSessionByNamespace(access.sessionId, namespace)
+                    const stopped = current
+                        ? await this.reconcilePersistedHermesResumeAttempt(current, { allowUnknownWhenInactive: false })
+                        : false
+                    if (!stopped) {
+                        await this.quarantineHermesResume(access.sessionId, namespace, targetMachine.id)
+                        return { type: 'error', message: 'Hermes resume failed and the child is still active', code: 'resume_failed', rollbackSafe: false }
+                    }
+                }
                 return { type: 'error', message: 'Session failed to become active', code: 'resume_failed' }
             }
 
@@ -5987,6 +6097,7 @@ export class SyncEngine {
             const needsReadyBeforeSuccess = resumedStartingMode === 'pty'
                 || requiresPiNativeReady
                 || requiresAgyNativeReady
+                || requiresHermesNativeReady
                 || (
                     spawnResult.sessionId !== access.sessionId
                     && flavor === 'cursor'
@@ -6049,6 +6160,56 @@ export class SyncEngine {
                             return { type: 'error', message: 'Pi native resume timed out and the child is still active', code: 'resume_failed', rollbackSafe: false }
                         }
                     }
+                    if (requiresHermesNativeReady && readyResult === 'timeout') {
+                        let status: 'stopped' | 'already_gone' | 'still_alive' | 'unknown'
+                        try {
+                            status = await this.rpcGateway.stopRunnerSession(
+                                targetMachine.id,
+                                spawnResult.sessionId
+                            )
+                        } catch {
+                            status = 'still_alive'
+                        }
+                        let inactive = false
+                        if (status === 'already_gone') {
+                            const current = this.sessionCache.getSession(spawnResult.sessionId)
+                            if (current?.active) {
+                                this.handleSessionEnd({ sid: spawnResult.sessionId, time: Date.now(), reason: 'error' })
+                            }
+                            inactive = true
+                        } else if (status === 'stopped') {
+                            inactive = await this.waitForSessionInactive(spawnResult.sessionId)
+                        }
+                        if (!inactive) {
+                            if (!this.sessionReadyIds.has(spawnResult.sessionId)) {
+                                await this.quarantineHermesResume(access.sessionId, namespace, targetMachine.id)
+                            }
+                            return {
+                                type: 'error',
+                                message: 'Hermes native resume timed out and the child is still active',
+                                code: 'resume_failed',
+                                rollbackSafe: false,
+                            }
+                        }
+                    }
+                    if (requiresHermesNativeReady) {
+                        try {
+                            await this.writeHermesResumeAttempt(
+                                access.sessionId,
+                                namespace,
+                                null,
+                                !this.sessionReadyIds.has(spawnResult.sessionId)
+                            )
+                        } catch {
+                            this.hermesResumeQuarantinedIds.add(access.sessionId)
+                            return {
+                                type: 'error',
+                                message: 'Hermes resume failed and cleanup metadata could not be cleared',
+                                code: 'resume_failed',
+                                rollbackSafe: false,
+                            }
+                        }
+                    }
                     if (resumedStartingMode === 'pty') {
                         try {
                             // Child stopped after timeout — restore archive from
@@ -6089,6 +6250,10 @@ export class SyncEngine {
                         ? readyResult === 'ended'
                             ? 'Pi session ended before native resume completed'
                             : 'Pi session failed to become native-ready'
+                        : flavor === 'hermes'
+                            ? readyResult === 'ended'
+                                ? 'Hermes session ended before native resume completed'
+                                : 'Hermes session failed to become native-ready'
                         : resumedStartingMode === 'pty'
                             ? readyResult === 'ended'
                                 ? 'Session ended before the agent PTY became ready'
@@ -6132,6 +6297,22 @@ export class SyncEngine {
                     }
                 }
             }
+            if (requiresHermesNativeReady) {
+                try {
+                    await this.writeHermesResumeAttempt(spawnResult.sessionId, namespace, null)
+                    this.hermesResumeQuarantinedIds.delete(access.sessionId)
+                    this.hermesResumeQuarantinedIds.delete(spawnResult.sessionId)
+                    hermesResumeSucceeded = true
+                } catch {
+                    this.hermesResumeQuarantinedIds.add(access.sessionId)
+                    return {
+                        type: 'error',
+                        message: 'Hermes resumed but cleanup metadata could not be cleared',
+                        code: 'resume_failed',
+                        rollbackSafe: false,
+                    }
+                }
+            }
             return { type: 'success', sessionId: spawnResult.sessionId }
         } finally {
             if (resumedStartingMode === 'pty') {
@@ -6146,6 +6327,17 @@ export class SyncEngine {
                     && this.sessionCache.getSession(access.sessionId)?.metadata?.ptyResumeAttempt?.state === 'resuming'
                 ) {
                     await this.writePtyResumeAttempt(access.sessionId, namespace, null, true).catch(() => {})
+                }
+            }
+            if (requiresHermesNativeReady) {
+                this.hermesResumeInFlightIds.delete(access.sessionId)
+                const attemptState = this.sessionCache.getSession(access.sessionId)?.metadata?.hermesResumeAttempt?.state
+                if (
+                    !hermesResumeSucceeded
+                    && !this.hermesResumeQuarantinedIds.has(access.sessionId)
+                    && (attemptState === 'preparing' || attemptState === 'resuming')
+                ) {
+                    await this.writeHermesResumeAttempt(access.sessionId, namespace, null, true).catch(() => {})
                 }
             }
             if (requiresPiNativeReady) {
@@ -6376,6 +6568,29 @@ export class SyncEngine {
                 }
             }
             return { type: 'error', message: 'Pi resume is already in progress', code: 'resume_failed' }
+        }
+
+        if (this.hermesResumeInFlightIds.has(access.sessionId)) {
+            return { type: 'error', message: 'Hermes resume is already in progress', code: 'resume_failed' }
+        }
+        if (
+            this.hermesResumeQuarantinedIds.has(access.sessionId)
+            && !metadata?.hermesResumeAttempt
+        ) {
+            return { type: 'error', message: 'Hermes resume cleanup is incomplete', code: 'resume_failed' }
+        }
+        if (metadata?.hermesResumeAttempt) {
+            const reconciled = await this.reconcilePersistedHermesResumeAttempt(session, { allowUnknownWhenInactive: true })
+            if (!reconciled) {
+                return {
+                    type: 'error',
+                    message: 'Hermes native resume timed out and the child is still active',
+                    code: 'resume_failed',
+                }
+            }
+            this.hermesResumeQuarantinedIds.delete(access.sessionId)
+            session = this.sessionCache.getSessionByNamespace(access.sessionId, namespace) ?? session
+            metadata = session.metadata
         }
 
         if (session.active) {
@@ -6653,6 +6868,7 @@ export class SyncEngine {
             && (prev?.cursorSessionId ?? null) === (next.cursorSessionId ?? null)
             && (prev?.piSessionId ?? null) === (next.piSessionId ?? null)
             && (prev?.kimiSessionId ?? null) === (next.kimiSessionId ?? null)
+            && (prev?.hermesSessionId ?? null) === (next.hermesSessionId ?? null)
             && (prev?.agySessionId ?? null) === (next.agySessionId ?? null)
             && (prev?.copilotSessionId ?? null) === (next.copilotSessionId ?? null)
     }
@@ -6785,6 +7001,134 @@ export class SyncEngine {
             machineId,
             startedAt: Date.now(),
         })
+    }
+
+    private async writeHermesResumeAttempt(
+        sessionId: string,
+        namespace: string,
+        attempt: HermesResumeAttempt | null,
+        restoreArchive = false
+    ): Promise<void> {
+        for (let i = 0; i < 5; i += 1) {
+            const current = this.sessionCache.getSessionByNamespace(sessionId, namespace)
+                ?? this.sessionCache.refreshSession(sessionId)
+            if (!current?.metadata) throw new Error('Hermes resume attempt session metadata is unavailable')
+            if (!attempt && current.metadata.hermesResumeAttempt === undefined) {
+                return
+            }
+            const next: Record<string, unknown> = { ...current.metadata }
+            if (attempt) {
+                next.hermesResumeAttempt = attempt
+            } else {
+                const snapshot = current.metadata.hermesResumeAttempt?.archiveSnapshot
+                // Explicit-clear sentinel for HUB_OWNED_METADATA_FIELDS.
+                next.hermesResumeAttempt = null
+                if (restoreArchive && snapshot) {
+                    if (snapshot.lifecycleState === undefined) delete next.lifecycleState
+                    else next.lifecycleState = snapshot.lifecycleState
+                    if (snapshot.lifecycleStateSince === undefined) delete next.lifecycleStateSince
+                    else next.lifecycleStateSince = snapshot.lifecycleStateSince
+                    if (snapshot.archivedBy === undefined) delete next.archivedBy
+                    else next.archivedBy = snapshot.archivedBy
+                    if (snapshot.archiveReason === undefined) delete next.archiveReason
+                    else next.archiveReason = snapshot.archiveReason
+                }
+            }
+            const result = this.store.sessions.updateSessionMetadata(
+                sessionId,
+                next,
+                current.metadataVersion,
+                namespace,
+                { touchUpdatedAt: false }
+            )
+            if (result.result === 'success') {
+                this.sessionCache.refreshSession(sessionId)
+                return
+            }
+            if (result.result !== 'version-mismatch') throw new Error('Failed to update Hermes resume attempt')
+            this.sessionCache.refreshSession(sessionId)
+        }
+        throw new Error('Hermes resume attempt metadata was modified concurrently')
+    }
+
+    private async quarantineHermesResume(sessionId: string, namespace: string, machineId: string): Promise<void> {
+        this.hermesResumeQuarantinedIds.add(sessionId)
+        try {
+            const existingAttempt = this.sessionCache.getSession(sessionId)?.metadata?.hermesResumeAttempt
+            await this.writeHermesResumeAttempt(sessionId, namespace, {
+                ...existingAttempt,
+                state: 'quarantined',
+                machineId,
+                startedAt: Date.now(),
+            })
+        } catch {
+            // The durable pre-spawn `resuming` marker remains
+            // the restart-safe fail-closed source of truth.
+        }
+    }
+
+    private async reconcilePersistedHermesResumeAttempt(
+        session: Session,
+        opts?: { allowUnknownWhenInactive?: boolean }
+    ): Promise<boolean> {
+        const attempt = session.metadata?.hermesResumeAttempt
+        if (!attempt) return true
+        if (this.sessionReadyIds.has(session.id)) {
+            try {
+                await this.writeHermesResumeAttempt(session.id, session.namespace, null)
+                this.hermesResumeQuarantinedIds.delete(session.id)
+                return true
+            } catch {
+                this.hermesResumeQuarantinedIds.add(session.id)
+                return false
+            }
+        }
+        let status: 'stopped' | 'already_gone' | 'still_alive' | 'unknown'
+        try {
+            status = await this.rpcGateway.stopRunnerSession(attempt.machineId, session.id)
+        } catch {
+            return false
+        }
+        if (this.sessionReadyIds.has(session.id)) {
+            try {
+                await this.writeHermesResumeAttempt(session.id, session.namespace, null, false)
+                this.hermesResumeQuarantinedIds.delete(session.id)
+                return true
+            } catch {
+                this.hermesResumeQuarantinedIds.add(session.id)
+                return false
+            }
+        }
+        if (status === 'still_alive') return false
+        if (status === 'unknown') {
+            const live = this.sessionCache.getSession(session.id)
+            const canRecoverNoChild = !live?.active && (
+                attempt.state === 'preparing'
+                || (attempt.state === 'resuming' && opts?.allowUnknownWhenInactive === true)
+            )
+            if (!canRecoverNoChild) return false
+        }
+        if (status === 'stopped') {
+            const inactive = await this.waitForSessionInactive(session.id)
+            if (!inactive && !this.sessionReadyIds.has(session.id)) return false
+        }
+        const current = this.sessionCache.getSession(session.id)
+        if (current?.active && !this.sessionReadyIds.has(session.id)) {
+            this.handleSessionEnd({ sid: session.id, time: Date.now(), reason: 'error' })
+        }
+        try {
+            await this.writeHermesResumeAttempt(
+                session.id,
+                session.namespace,
+                null,
+                !this.sessionReadyIds.has(session.id)
+            )
+            this.hermesResumeQuarantinedIds.delete(session.id)
+            return true
+        } catch {
+            this.hermesResumeQuarantinedIds.add(session.id)
+            return false
+        }
     }
 
     private isPiResumeBlocked(sessionId: string): boolean {
@@ -7303,6 +7647,22 @@ export class SyncEngine {
             () => this.rpcGateway.listDshModelsForSession(sessionId),
             SyncEngine.modelListCacheable
         ) as RpcListDshModelsResponse
+    }
+
+    async listHermesModelsForMachine(machineId: string): Promise<RpcListHermesModelsResponse> {
+        return await this.modelListCache.get(
+            `${machineId}|hermes-models`,
+            () => this.rpcGateway.listHermesModelsForMachine(machineId),
+            SyncEngine.modelListCacheable
+        ) as RpcListHermesModelsResponse
+    }
+
+    async listHermesModelsForSession(sessionId: string): Promise<RpcListHermesModelsResponse> {
+        return await this.modelListCache.get(
+            `${sessionId}|hermes-models`,
+            () => this.rpcGateway.listHermesModelsForSession(sessionId),
+            SyncEngine.modelListCacheable
+        ) as RpcListHermesModelsResponse
     }
 
     async listGrokReasoningEffortOptionsForSession(sessionId: string): Promise<RpcListGrokReasoningEffortOptionsResponse> {

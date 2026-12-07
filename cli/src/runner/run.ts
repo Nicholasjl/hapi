@@ -923,7 +923,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           await maybeCleanupWorktree('no-pid');
           return {
             type: 'error',
-            errorMessage
+            errorMessage,
+            childStarted: false
           };
         }
         happyProcess.removeListener('error', captureSpawnErrorBeforePidCheck);
@@ -1195,7 +1196,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         });
         return {
           type: 'error',
-          errorMessage: `Failed to spawn session: ${errorMessage}`
+          errorMessage: `Failed to spawn session: ${errorMessage}`,
+          ...(!happyProcess?.pid ? { childStarted: false } : {})
         };
       }
     };
@@ -2258,6 +2260,8 @@ export function buildCliArgs(
             ? 'opencode'
             : agent === 'dsh'
               ? 'dsh'
+              : agent === 'hermes'
+                ? 'hermes'
               : agent === 'pi'
                 ? 'pi'
                 : agent === 'agy'

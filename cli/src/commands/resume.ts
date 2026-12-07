@@ -265,6 +265,18 @@ const RESUME_FLAVORS = {
                 model: target.model ?? undefined
             })
         }
+    },
+    hermes: {
+        policy: HANDOFF,
+        launch: async (target, mode) => {
+            const { runHermes } = await import('@/hermes/runHermes')
+            await runHermes({
+                ...baseFields(target),
+                permissionMode: storedMode(Flavors.hermes, mode),
+                startingMode: 'remote',
+                model: target.model ?? undefined
+            })
+        }
     }
 } satisfies Record<AgentFlavor, ResumeFlavor>
 async function dispatchLocalResume(target: LocalResumeTarget): Promise<void> {
