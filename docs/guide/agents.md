@@ -479,6 +479,15 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   inspect the runner's policy; don't retry denied review material through
   another wrapper.
 
+  For delegated tool use, choose the child policy at the call site. If the
+  current parent turn is confirmed to be in YOLO mode **and** the task allows
+  autonomous tool use, the caller can pass `--dangerously-skip-permissions`
+  to AGY. This approves all of AGY's tool prompts; it does not forward them
+  to the parent. Keep any task-required sandbox. Omit the flag for a
+  text-only review, a restricted task, or an unknown parent policy. If a
+  tool action needs the parent's individual approval, do not run that action
+  through unattended `--print` as a substitute for approval.
+
   Remote-only — there is no local terminal input path or PTY/TUI wrapper. MCP
   servers are loaded natively from `~/.gemini/config/mcp_config.json` or
   workspace `.agents/mcp_config.json`, and over ACP HAPI attaches its own
