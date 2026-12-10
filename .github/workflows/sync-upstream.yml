@@ -10,33 +10,92 @@ concurrency:
     cancel-in-progress: false
 
 jobs:
-    sync:
+    prepare:
         if: github.repository == 'Nicholasjl/hapi' && github.ref == 'refs/heads/main'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        outputs:
+            candidate: ${{ steps.merge.outputs.candidate }}
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  ref: main
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - run: bash .github/scripts/test-personal-sync.sh
+            - name: Merge upstream main and own open upstream PRs
+              id: merge
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  set -euo pipefail
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+                  base=$(git rev-parse HEAD)
+                  gh api --paginate 'repos/tiann/hapi/pulls?state=open&base=main&per_page=100' \
+                    --jq '.[] | select(.user.login == "Nicholasjl" and .head.repo.full_name == "Nicholasjl/hapi") | [.number,.head.sha] | @tsv' \
+                    | sort -n > "$RUNNER_TEMP/prs"
+                  bash .github/scripts/personal-sync.sh https://github.com/tiann/hapi.git "$RUNNER_TEMP/prs"
+                  candidate=$(git rev-parse HEAD)
+                  if [[ $candidate != "$base" ]]; then
+                      git branch sync-candidate "$candidate"
+                      git bundle create "$RUNNER_TEMP/candidate.bundle" refs/heads/sync-candidate "^$base"
+                      echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+                  fi
+            - if: steps.merge.outputs.candidate != ''
+              uses: actions/upload-artifact@v4
+              with:
+                  name: sync-candidate
+                  path: ${{ runner.temp }}/candidate.bundle
+                  retention-days: 1
+
+    test:
+        needs: prepare
+        if: needs.prepare.outputs.candidate != ''
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
+            - uses: actions/download-artifact@v4
+              with:
+                  name: sync-candidate
+                  path: ${{ runner.temp }}
+            - env:
+                  CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+              run: |
+                  git fetch "$RUNNER_TEMP/candidate.bundle" refs/heads/sync-candidate
+                  test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
+                  git checkout --detach "$CANDIDATE"
+            - uses: oven-sh/setup-bun@v2
+            - run: bun install --frozen-lockfile
+            - run: docker pull mcr.microsoft.com/powershell:latest
+            - run: bun run typecheck && bun run test
+
+    publish:
+        needs: [prepare, test]
         runs-on: ubuntu-latest
         permissions:
             contents: write
         steps:
             - uses: actions/checkout@v4
               with:
-                  ref: main
                   fetch-depth: 0
-                  token: ${{ secrets.AUTO_MERGE_TOKEN || secrets.GITHUB_TOKEN }}
-
-            - name: Merge upstream tiann/hapi main into personal main
+                  token: ${{ secrets.AUTO_MERGE_TOKEN || github.token }}
+            - uses: actions/download-artifact@v4
+              with:
+                  name: sync-candidate
+                  path: ${{ runner.temp }}
+            - name: Fast-forward personal main to the tested commit only
+              env:
+                  CANDIDATE: ${{ needs.prepare.outputs.candidate }}
               run: |
-                  set -euo pipefail
-                  git config user.name "github-actions[bot]"
-                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-                  git remote add upstream https://github.com/tiann/hapi.git
-                  git fetch upstream main
-
-                  AHEAD=$(git rev-list --count HEAD..upstream/main)
-                  echo "Upstream commits to sync: $AHEAD"
-                  if [ "$AHEAD" -eq 0 ]; then
-                      echo "Personal main is already up to date with tiann/hapi:main."
-                      exit 0
-                  fi
-
-                  git merge --no-edit upstream/main
-                  git push origin main
+                  git fetch "$RUNNER_TEMP/candidate.bundle" refs/heads/sync-candidate
+                  test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
+                  git push origin "$CANDIDATE:refs/heads/main"
