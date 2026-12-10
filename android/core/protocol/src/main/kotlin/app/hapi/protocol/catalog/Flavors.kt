@@ -65,10 +65,10 @@ object Flavors {
         "agy" to setOf(FlavorCapability.ModelChange),
         "claude" to setOf(FlavorCapability.ModelChange, FlavorCapability.Effort),
         "gemini" to setOf(FlavorCapability.ModelChange),
-        "hermes" to setOf(FlavorCapability.ModelChange),
         "kimi" to setOf(FlavorCapability.ModelChange),
         "copilot" to setOf(FlavorCapability.ModelChange),
         "grok" to setOf(FlavorCapability.ModelChange, FlavorCapability.Effort),
+        "hermes" to setOf(FlavorCapability.ModelChange),
         "codex" to setOf(FlavorCapability.ModelChange),
         "dsh" to emptySet(),
         "cursor" to setOf(FlavorCapability.ModelChange),
@@ -80,10 +80,10 @@ object Flavors {
         "agy" to "Antigravity",
         "claude" to "Claude",
         "gemini" to "Gemini",
-        "hermes" to "Hermes",
         "kimi" to "Kimi",
         "copilot" to "Copilot",
         "grok" to "Grok Build",
+        "hermes" to "Hermes",
         "codex" to "Codex",
         "dsh" to "DeepSeek Harness",
         "cursor" to "Cursor",
@@ -106,5 +106,5 @@ object Flavors {
     /** `isCodexFamilyFlavor`: flavors sharing the codex-style generic envelope UX. */
     fun isCodexFamily(flavor: String?): Boolean =
         flavor == "codex" || flavor == "gemini" || flavor == "grok"
-            || flavor == "hermes" || flavor == "kimi" || flavor == "copilot" || flavor == "opencode"
+            || flavor == "kimi" || flavor == "copilot" || flavor == "opencode"
 }

@@ -268,9 +268,9 @@ export function createMachinesRoutes(
             ?? hubDefaults?.agent
             ?? STOCK_PEER_SPAWN_DEFAULTS.agent
         // Validate startingMode against the resolved agent (hub default may be
-        // AGY/DSH even when the request omitted agent).
+        // AGY/DSH/Hermes even when the request omitted agent).
         if (
-            (effectiveAgent === 'agy' || effectiveAgent === 'dsh')
+            (effectiveAgent === 'agy' || effectiveAgent === 'dsh' || effectiveAgent === 'hermes')
             && startingMode
             && startingMode !== 'remote'
         ) {
@@ -514,35 +514,6 @@ export function createMachinesRoutes(
             return c.json({
                 success: false,
                 error: error instanceof Error ? error.message : 'Failed to list DSH models'
-            }, 500)
-        }
-    })
-
-    app.get('/machines/:id/hermes-models', async (c) => {
-        const engine = getSyncEngine()
-        if (!engine) {
-            return c.json({ success: false, error: 'Not connected' }, 503)
-        }
-
-        const machineId = c.req.param('id')
-        const machine = requireMachine(c, engine, machineId)
-        if (machine instanceof Response) {
-            return machine
-        }
-
-        try {
-            return c.json(await engine.listHermesModelsForMachine(machineId))
-        } catch (error) {
-            if (error instanceof RpcTargetMissingError) {
-                return c.json({
-                    success: false,
-                    error: error.message,
-                    code: RPC_TARGET_MISSING_ERROR_CODE
-                }, 503)
-            }
-            return c.json({
-                success: false,
-                error: error instanceof Error ? error.message : 'Failed to list Hermes models'
             }, 500)
         }
     })

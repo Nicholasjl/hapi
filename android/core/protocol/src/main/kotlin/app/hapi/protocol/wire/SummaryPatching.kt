@@ -121,9 +121,9 @@ object SummaryPatching {
                 "gemini" -> metadata.geminiSessionId
                 "opencode" -> metadata.opencodeSessionId
                 "grok" -> metadata.grokSessionId
+                "hermes" -> metadata.hermesSessionId
                 "agy" -> metadata.agySessionId
                 "cursor" -> metadata.cursorSessionId
-                "hermes" -> metadata.hermesSessionId
                 "kimi" -> metadata.kimiSessionId
                 "copilot" -> metadata.copilotSessionId
                 "pi" -> metadata.piSessionId
@@ -137,10 +137,10 @@ object SummaryPatching {
             ?: metadata.geminiSessionId
             ?: metadata.opencodeSessionId
             ?: metadata.grokSessionId
+            ?: metadata.hermesSessionId
             ?: metadata.agySessionId
             ?: metadata.cursorSessionId
             ?: metadata.kimiSessionId
-            ?: metadata.hermesSessionId
             ?: metadata.copilotSessionId
             ?: metadata.dshSessionId
     }

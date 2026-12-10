@@ -1433,12 +1433,6 @@ export class ApiClient {
         )
     }
 
-    async getMachineHermesModels(machineId: string): Promise<HermesModelsResponse> {
-        return await this.request<HermesModelsResponse>(
-            `/api/machines/${encodeURIComponent(machineId)}/hermes-models`
-        )
-    }
-
     async getMachinePiModels(machineId: string): Promise<PiModelsResponse> {
         return await this.request<PiModelsResponse>(
             `/api/machines/${encodeURIComponent(machineId)}/pi-models`

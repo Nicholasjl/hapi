@@ -187,13 +187,8 @@
                 "tone": "neutral"
             },
             {
-                "label": "Read Only",
-                "mode": "read-only",
-                "tone": "warning"
-            },
-            {
-                "label": "Safe Yolo",
-                "mode": "safe-yolo",
+                "label": "Accept Edits",
+                "mode": "acceptEdits",
                 "tone": "warning"
             },
             {

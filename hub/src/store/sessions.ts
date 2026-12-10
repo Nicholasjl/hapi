@@ -91,7 +91,6 @@ const HUB_OWNED_METADATA_FIELDS = [
     'codexArchivedFork',
     'codexResumePending',
     'agyImportedAt',
-    'hermesResumeAttempt',
     'titleSuggestionAutoAttemptedAt',
     'titleSuggestionTurn',
     'promptTitle',

@@ -28,9 +28,9 @@ export function resolveAgentSessionIdFromMetadata(
         case 'gemini': return metadata.geminiSessionId ?? undefined
         case 'opencode': return metadata.opencodeSessionId ?? undefined
         case 'grok': return metadata.grokSessionId ?? undefined
+        case 'hermes': return metadata.hermesSessionId ?? undefined
         case 'cursor': return metadata.cursorSessionId ?? undefined
         case 'kimi': return metadata.kimiSessionId ?? undefined
-        case 'hermes': return metadata.hermesSessionId ?? undefined
         case 'copilot': return metadata.copilotSessionId ?? undefined
         case 'pi': return metadata.piSessionId ?? undefined
         case 'dsh': return metadata.dshSessionId ?? undefined

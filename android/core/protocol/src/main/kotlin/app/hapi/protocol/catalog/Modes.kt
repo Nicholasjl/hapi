@@ -63,7 +63,7 @@ object PermissionModes {
         PermissionMode.AutoReview, PermissionMode.Yolo,
     )
 
-    /** `GEMINI_PERMISSION_MODES` (hermes/kimi/copilot share the same list). */
+    /** `GEMINI_PERMISSION_MODES` (kimi/copilot share the same list). */
     val GEMINI = listOf(
         PermissionMode.Default, PermissionMode.ReadOnly,
         PermissionMode.SafeYolo, PermissionMode.Yolo,
@@ -73,6 +73,11 @@ object PermissionModes {
     val GROK = listOf(
         PermissionMode.Default, PermissionMode.Auto,
         PermissionMode.Plan, PermissionMode.BypassPermissions,
+    )
+
+    /** `HERMES_PERMISSION_MODES`. */
+    val HERMES = listOf(
+        PermissionMode.Default, PermissionMode.AcceptEdits, PermissionMode.Yolo,
     )
 
     /** `OPENCODE_PERMISSION_MODES`. */
@@ -92,10 +97,10 @@ object PermissionModes {
     fun forFlavor(flavor: String?): List<PermissionMode> = when (flavor) {
         "codex" -> CODEX
         "gemini" -> GEMINI
-        "hermes" -> GEMINI
         "kimi" -> GEMINI
         "copilot" -> GEMINI
         "grok" -> GROK
+        "hermes" -> HERMES
         "opencode" -> OPENCODE
         "dsh" -> emptyList()
         "agy" -> AGY

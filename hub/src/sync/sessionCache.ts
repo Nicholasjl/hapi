@@ -22,7 +22,7 @@ const TURN_RECOVERY_WINDOW_MS = 10 * 60_000
 // HTTP caller as 409 instead of spinning forever.
 const METADATA_RETRY_ATTEMPTS = 5
 type RuntimeConfigKey = 'permissionMode' | 'model' | 'modelReasoningEffort' | 'effort' | 'serviceTier' | 'collaborationMode' | 'copilotAgentMode'
-type AgentSessionIdField = 'dshSessionId' | 'codexSessionId' | 'claudeSessionId' | 'geminiSessionId' | 'opencodeSessionId' | 'grokSessionId' | 'cursorSessionId' | 'piSessionId' | 'agySessionId' | 'hermesSessionId' | 'copilotSessionId'
+type AgentSessionIdField = 'dshSessionId' | 'codexSessionId' | 'claudeSessionId' | 'geminiSessionId' | 'opencodeSessionId' | 'grokSessionId' | 'hermesSessionId' | 'cursorSessionId' | 'piSessionId' | 'agySessionId' | 'copilotSessionId'
 
 /**
  * A DSH row is eligible for dedup only when the CLI attested the same native
@@ -3039,13 +3039,12 @@ export class SessionCache {
 
     private extractAgentSessionId(
         metadata: NonNullable<Session['metadata']>
-    ): { field: AgentSessionIdField; value: string; dedupeKey: string; machineScoped: boolean; machineId?: string } | null {
+    ): { field: AgentSessionIdField; value: string; dedupeKey: string; machineId?: string } | null {
         const scoped = (field: AgentSessionIdField, value: string) => {
-            const machineScoped = field === 'hermesSessionId' || field === 'piSessionId' || field === 'opencodeSessionId' || field === 'agySessionId'
+            const machineScoped = field === 'piSessionId' || field === 'opencodeSessionId' || field === 'agySessionId'
             return {
                 field,
                 value,
-                machineScoped,
                 dedupeKey: machineScoped ? `${field}:${metadata.machineId ?? 'unscoped'}:${value}` : `${field}:${value}`,
                 ...(machineScoped && metadata.machineId ? { machineId: metadata.machineId } : {})
             }
@@ -3068,10 +3067,10 @@ export class SessionCache {
         if (metadata.geminiSessionId) return scoped('geminiSessionId', metadata.geminiSessionId)
         if (metadata.opencodeSessionId) return scoped('opencodeSessionId', metadata.opencodeSessionId)
         if (metadata.grokSessionId) return scoped('grokSessionId', metadata.grokSessionId)
+        if (metadata.hermesSessionId) return scoped('hermesSessionId', metadata.hermesSessionId)
         if (metadata.cursorSessionId) return scoped('cursorSessionId', metadata.cursorSessionId)
         if (metadata.piSessionId) return scoped('piSessionId', metadata.piSessionId)
         if (metadata.agySessionId) return scoped('agySessionId', metadata.agySessionId)
-        if (metadata.hermesSessionId) return scoped('hermesSessionId', metadata.hermesSessionId)
         if (metadata.copilotSessionId) return scoped('copilotSessionId', metadata.copilotSessionId)
         return null
     }
@@ -3124,7 +3123,7 @@ export class SessionCache {
                 const passSession = currentSession ?? session
                 const passMetadata = currentSession?.metadata ?? session.metadata
                 const candidates: { id: string; session: Session }[] = []
-                const { machineScoped } = agentId
+                const machineScoped = agentId.field === 'piSessionId' || agentId.field === 'opencodeSessionId' || agentId.field === 'agySessionId'
                 const matchesAgentId = (meta: NonNullable<Session['metadata']>) => {
                     if (agentId.field === 'dshSessionId') {
                         return agentId.machineId !== undefined

@@ -12,7 +12,6 @@ import KimiMono from '@lobehub/icons/es/Kimi/components/Mono'
 import OpenCodeMono from '@lobehub/icons/es/OpenCode/components/Mono'
 import type { IconType } from '@lobehub/icons/es/types'
 import { CopilotIcon } from '@/components/icons/CopilotIcon'
-import hermesIcon from '@/assets/hermes-icon.png'
 
 // Use the tile-free glyph for Codex with a blue visible on light and dark surfaces.
 // Kimi uses Mono because its Color glyph is white.
@@ -33,6 +32,18 @@ function PiLogo() {
         <svg viewBox="0 0 800 800" width="100%" height="100%" fill="currentColor">
             <path fillRule="evenodd" d="M165.29 165.29h352.07V400H400v117.36H282.65v117.36H165.29zM282.65 282.65V400H400V282.65z" />
             <path d="M517.36 400h117.36v234.72H517.36z" />
+        </svg>
+    )
+}
+
+function HermesLogo() {
+    return (
+        <svg viewBox="0 0 24 24" width="100%" height="100%" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M5 5v14" />
+            <path d="M19 5v14" />
+            <path d="M5 12h14" />
+            <path d="M3 8.5 7 5" />
+            <path d="M21 8.5 17 5" />
         </svg>
     )
 }
@@ -84,9 +95,9 @@ export function AgentFlavorIcon({ flavor, className }: { flavor?: string | null;
         return (
             <span
                 aria-hidden="true"
-                className={`inline-flex items-center justify-center leading-none ${sizeClass}`}
+                className={`inline-flex items-center justify-center leading-none text-[var(--app-fg)] ${sizeClass}`}
             >
-                <img src={hermesIcon} alt="" className="h-full w-full rounded-sm object-contain" />
+                <HermesLogo />
             </span>
         )
     }

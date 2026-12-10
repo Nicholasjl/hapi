@@ -300,11 +300,11 @@ const grok = defineFlavor({
 const hermes = defineFlavor({
     label: 'Hermes',
     supportsModelChange: true,
-    modelField: { kind: 'select', optionSource: 'machine' },
+    modelField: null,
     settingsFields: [],
     effort: null,
     permissionReplyStyle: 'decision',
-    permissionModes: ['default', 'read-only', 'safe-yolo', 'yolo'],
+    permissionModes: ['default', 'acceptEdits', 'yolo'],
     launchPermissionModes: null,
     decisionToolNamePrefix: null,
     ownPermissionFormState: false,

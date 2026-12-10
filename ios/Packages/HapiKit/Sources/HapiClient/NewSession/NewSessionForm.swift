@@ -115,7 +115,7 @@ public enum NewSessionLogic {
     /// (`web/src/lib/codexFamilyPermissionAgents.ts`). Gemini is listed for
     /// completeness though it is not creatable.
     public static let codexFamilyPermissionAgents: Set<AgentFlavor> = [
-        .codex, .gemini, .hermes, .kimi, .copilot, .opencode,
+        .codex, .gemini, .kimi, .copilot, .opencode,
     ]
 
     public static func usesCodexFamilyPermissionModes(_ flavor: AgentFlavor) -> Bool {
@@ -127,7 +127,7 @@ public enum NewSessionLogic {
     /// through the same native select (web `usesNativePermissionSelect`,
     /// `web/src/lib/codexFamilyPermissionAgents.ts`).
     public static func usesNativePermissionSelect(_ flavor: AgentFlavor) -> Bool {
-        flavor == .claude || flavor == .grok || usesCodexFamilyPermissionModes(flavor)
+        flavor == .claude || flavor == .grok || flavor == .hermes || usesCodexFamilyPermissionModes(flavor)
     }
 
     /// `resolveHapiYoloPermissionMode` (`shared/src/agentConfig.ts`) — the

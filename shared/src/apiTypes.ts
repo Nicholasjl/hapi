@@ -1417,7 +1417,6 @@ export type ListDshModelsResponse = DshModelsResponse
 export type HermesModelSummary = {
     modelId: string
     name?: string
-    description?: string
 }
 
 export type HermesModelsResponse = {
@@ -1427,7 +1426,6 @@ export type HermesModelsResponse = {
     error?: string
 }
 export type ListHermesModelsResponse = HermesModelsResponse
-export type ListHermesModelsForMachineResponse = HermesModelsResponse
 
 export type GrokReasoningEffortOption = {
     value: string

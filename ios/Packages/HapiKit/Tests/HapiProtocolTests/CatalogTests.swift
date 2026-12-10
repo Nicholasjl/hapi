@@ -80,7 +80,6 @@ struct CatalogTests {
         let expected: [PermissionMode] = [.default, .readOnly, .safeYolo, .yolo]
         #expect(permissionModes(forFlavor: "codex") == [.default, .readOnly, .autoReview, .yolo])
         #expect(permissionModes(forFlavor: "gemini") == expected)
-        #expect(permissionModes(forFlavor: "hermes") == expected)
         #expect(permissionModes(forFlavor: "kimi") == expected)
         #expect(permissionModes(forFlavor: "copilot") == expected)
     }
@@ -94,6 +93,7 @@ struct CatalogTests {
 
     @Test func remainingFlavorsMatchTheirDeclaredSets() {
         #expect(permissionModes(forFlavor: "grok") == [.default, .auto, .plan, .bypassPermissions])
+        #expect(permissionModes(forFlavor: "hermes") == [.default, .acceptEdits, .yolo])
         #expect(permissionModes(forFlavor: "opencode") == [.default, .plan, .yolo])
         #expect(permissionModes(forFlavor: "agy") == [.requestReview, .acceptEdits, .plan, .alwaysProceed])
         #expect(permissionModes(forFlavor: "cursor") == [.default, .plan, .ask, .debug, .autoReview, .yolo])
@@ -180,8 +180,8 @@ struct CatalogTests {
     @Test func flavorLabelsMatchFlavorsTs() {
         #expect(AgentFlavor.agy.displayLabel == "Antigravity")
         #expect(AgentFlavor.grok.displayLabel == "Grok Build")
-        #expect(AgentFlavor.opencode.displayLabel == "OpenCode")
         #expect(AgentFlavor.hermes.displayLabel == "Hermes")
+        #expect(AgentFlavor.opencode.displayLabel == "OpenCode")
         #expect(AgentFlavor.dsh.displayLabel == "DeepSeek Harness")
         #expect(AgentFlavor.other("x").displayLabel == "Unknown")
         #expect(flavorLabel(forFlavor: "pi") == "Pi")
@@ -212,7 +212,6 @@ struct CatalogTests {
         #expect(isCodexFamilyFlavor("codex"))
         #expect(isCodexFamilyFlavor("gemini"))
         #expect(isCodexFamilyFlavor("grok"))
-        #expect(isCodexFamilyFlavor("hermes"))
         #expect(isCodexFamilyFlavor("kimi"))
         #expect(isCodexFamilyFlavor("copilot"))
         #expect(isCodexFamilyFlavor("opencode"))

@@ -224,10 +224,10 @@ const AGENT_SESSION_ID_FIELD_BY_FLAVOR: Partial<Record<AgentFlavor, keyof Metada
     gemini: 'geminiSessionId',
     opencode: 'opencodeSessionId',
     grok: 'grokSessionId',
+    hermes: 'hermesSessionId',
     agy: 'agySessionId',
     cursor: 'cursorSessionId',
     kimi: 'kimiSessionId',
-    hermes: 'hermesSessionId',
     copilot: 'copilotSessionId',
     pi: 'piSessionId',
     dsh: 'dshSessionId'
@@ -250,10 +250,10 @@ function getSummaryAgentSessionId(metadata: Metadata): string | undefined {
         ?? metadata.geminiSessionId
         ?? metadata.opencodeSessionId
         ?? metadata.grokSessionId
+        ?? metadata.hermesSessionId
         ?? metadata.agySessionId
         ?? metadata.cursorSessionId
         ?? metadata.kimiSessionId
-        ?? metadata.hermesSessionId
         ?? metadata.copilotSessionId
         ?? metadata.dshSessionId
         ?? undefined

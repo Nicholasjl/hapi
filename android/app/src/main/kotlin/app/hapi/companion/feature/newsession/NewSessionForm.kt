@@ -53,7 +53,7 @@ object NewSessionLogic {
      * (`web/src/lib/codexFamilyPermissionAgents.ts`). Gemini is listed for
      * completeness though it is not creatable.
      */
-    val CODEX_FAMILY_PERMISSION_AGENTS = setOf("codex", "gemini", "hermes", "kimi", "copilot", "opencode")
+    val CODEX_FAMILY_PERMISSION_AGENTS = setOf("codex", "gemini", "kimi", "copilot", "opencode")
 
     fun usesCodexFamilyPermissionModes(flavor: String?): Boolean =
         flavor in CODEX_FAMILY_PERMISSION_AGENTS
@@ -65,7 +65,7 @@ object NewSessionLogic {
      * `web/src/lib/codexFamilyPermissionAgents.ts`).
      */
     fun usesNativePermissionSelect(flavor: String?): Boolean =
-        flavor == "claude" || flavor == "grok" || usesCodexFamilyPermissionModes(flavor)
+        flavor == "claude" || flavor == "grok" || flavor == "hermes" || usesCodexFamilyPermissionModes(flavor)
 
     /**
      * Flavors whose create-form permission choice lives in the single

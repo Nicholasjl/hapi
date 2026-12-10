@@ -91,10 +91,12 @@ extension AgentFlavor {
         switch self {
         case .codex:
             return [.default, .readOnly, .autoReview, .yolo]
-        case .gemini, .hermes, .kimi, .copilot:
+        case .gemini, .kimi, .copilot:
             return [.default, .readOnly, .safeYolo, .yolo]
         case .grok:
             return [.default, .auto, .plan, .bypassPermissions]
+        case .hermes:
+            return [.default, .acceptEdits, .yolo]
         case .opencode:
             return [.default, .plan, .yolo]
         case .dsh:

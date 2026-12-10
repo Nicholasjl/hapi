@@ -131,7 +131,7 @@ extension AgentFlavor {
     /// protocol variants.
     public var isCodexFamily: Bool {
         switch self {
-        case .codex, .gemini, .grok, .hermes, .kimi, .copilot, .opencode: return true
+        case .codex, .gemini, .grok, .kimi, .copilot, .opencode: return true
         default: return false
         }
     }

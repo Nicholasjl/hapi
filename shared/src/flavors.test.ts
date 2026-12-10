@@ -56,6 +56,7 @@ describe('auto-approve mode', () => {
         ['agy', 'always-proceed'],
         ['claude', 'bypassPermissions'],
         ['codex', 'yolo'],
+        ['hermes', 'yolo'],
     ] as const)('%s uses %s, the only auto-approve mode in its list', (flavor, mode) => {
         expect(resolveHapiYoloPermissionMode(flavor)).toBe(mode)
     })

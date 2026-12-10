@@ -174,6 +174,9 @@ export function getModelOptionsForFlavor(
     if (flavor === 'dsh') {
         return []
     }
+    if (flavor === 'hermes') {
+        return []
+    }
     if (flavor === 'cursor') {
         return withCurrentModelOption([{ value: 'auto', label: CURSOR_AUTO_MODEL_LABEL }], currentModel)
     }
@@ -188,12 +191,6 @@ export function getModelOptionsForFlavor(
         return withCurrentModelOption([{ value: null, label: 'Auto' }], currentModel)
     }
     if (flavor === 'grok') {
-        return withCurrentModelOption([{ value: null, label: 'Default' }], currentModel)
-    }
-    if (flavor === 'hermes') {
-        if (customOptions && customOptions.length > 0) {
-            return withCurrentModelOption(customOptions, currentModel)
-        }
         return withCurrentModelOption([{ value: null, label: 'Default' }], currentModel)
     }
     // Pi model list is provided dynamically via piModels prop in SessionChat,
@@ -262,9 +259,6 @@ export function getNextModelForFlavor(
         return normalizeCurrentModel(currentModel)
     }
     if (flavor === 'grok') {
-        return normalizeCurrentModel(currentModel)
-    }
-    if (flavor === 'hermes') {
         return normalizeCurrentModel(currentModel)
     }
     // Pi model list is provided dynamically via piModels prop — pressing

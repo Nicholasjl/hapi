@@ -5,7 +5,6 @@ package app.hapi.companion.feature.newsession
 import app.hapi.data.api.ApiError
 import app.hapi.data.store.MachineListStore
 import app.hapi.protocol.catalog.AgentFlavor
-import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.wire.AgentAvailabilityEntry
 import app.hapi.protocol.wire.AgentAvailabilityResponse
 import app.hapi.protocol.wire.AgyModelSummary
@@ -429,20 +428,6 @@ class SpawnBodyTest {
             ),
         )
         assertEquals(setOf("directory", "agent", "model", "permissionMode", "sessionType"), kimi.keys)
-    }
-
-    @Test
-    fun `hermes uses native permission modes and omits yolo`() {
-        assertTrue(NewSessionLogic.usesNativePermissionSelect("hermes"))
-        assertEquals(PermissionMode.Yolo, NewSessionViewModel.hapiYoloNativeMode("hermes"))
-        val body = encode(
-            NewSessionLogic.buildSpawnRequest(
-                NewSessionForm(directory = "/repo", agent = "hermes", permissionMode = "safe-yolo", yolo = true),
-                codexFastTierVisible = false,
-            ),
-        )
-        assertEquals("safe-yolo", body["permissionMode"]!!.jsonPrimitive.content)
-        assertNull(body["yolo"])
     }
 
     @Test

@@ -3389,72 +3389,58 @@ describe('AcpSdkBackend agentInfo.version and flushPendingMessageBuffers', () =>
         });
     });
 
-    describe('loadSession validateResponse', () => {
-        it('rejects before mutating active session state or metadata when validateResponse throws', async () => {
-            const backend = new AcpSdkBackend({ command: 'hermes', args: ['acp'] });
-            const internal = backend as unknown as {
-                transport: {
-                    sendRequest: (method: string, params: unknown) => Promise<unknown>;
-                    close: () => Promise<void>;
-                } | null;
-                activeSessionId: string | null;
-            };
-            const retryOptions = (AcpSdkBackend as unknown as {
-                INIT_RETRY_OPTIONS: { maxAttempts: number };
-            }).INIT_RETRY_OPTIONS;
-            const originalMaxAttempts = retryOptions.maxAttempts;
-            retryOptions.maxAttempts = 1;
-
-            let mockResponse: unknown = {};
-            internal.transport = {
-                sendRequest: async () => mockResponse,
-                close: async () => {}
+    describe('Hermes ACP compatibility', () => {
+        it('rejects null and empty-object session/load responses without retrying when rejectEmptyResult is set', async () => {
+            const sendRequest = vi.fn()
+                .mockResolvedValueOnce(null)
+                .mockResolvedValueOnce({});
+            const backend = new AcpSdkBackend({ command: 'hermes', args: ['acp'], flavor: 'hermes' });
+            (backend as unknown as { transport: { sendRequest: typeof sendRequest; close: () => Promise<boolean> } }).transport = {
+                sendRequest,
+                close: async () => true
             };
 
-            try {
-                await expect(backend.loadSession({
-                    sessionId: 'hermes-missing',
-                    cwd: '/tmp/project',
-                    mcpServers: [],
-                    validateResponse: (response) => {
-                        if (!response || Object.keys(response as Record<string, unknown>).length === 0) {
-                            throw new Error('empty session/load response');
-                        }
-                    }
-                })).rejects.toThrow('empty session/load response');
-                expect(internal.activeSessionId).toBeNull();
-                expect(backend.getSessionModelsMetadata('hermes-missing')).toBeUndefined();
+            await expect(backend.loadSession(
+                { sessionId: 'missing-id-null', cwd: '/tmp/project', mcpServers: [] },
+                { rejectEmptyResult: true }
+            )).rejects.toThrow(/returned empty result/i);
+            await expect(backend.loadSession(
+                { sessionId: 'missing-id-empty', cwd: '/tmp/project', mcpServers: [] },
+                { rejectEmptyResult: true }
+            )).rejects.toThrow(/returned empty result/i);
+            expect(sendRequest).toHaveBeenCalledTimes(2);
+            await backend.disconnect();
+        });
 
-                mockResponse = {
-                    models: {
-                        currentModelId: 'custom:magpie:qwen-plus',
-                        availableModels: [{ modelId: 'custom:magpie:qwen-plus', name: 'qwen-plus' }]
-                    },
-                    modes: {
-                        currentModeId: 'default',
-                        availableModes: []
-                    }
-                };
-                const loadedId = await backend.loadSession({
-                    sessionId: 'hermes-ok',
-                    cwd: '/tmp/project',
-                    mcpServers: [],
-                    validateResponse: (response) => {
-                        if (!response || Object.keys(response as Record<string, unknown>).length === 0) {
-                            throw new Error('empty session/load response');
+        it('optimistically updates currentModelId on setModel for hermes when server returns empty response', async () => {
+            const sendRequest = vi.fn(async (method: string) => {
+                if (method === 'session/new') {
+                    return {
+                        sessionId: 'hermes-1',
+                        models: {
+                            currentModelId: 'openrouter:anthropic/claude-sonnet-4',
+                            availableModels: [
+                                { modelId: 'openrouter:anthropic/claude-sonnet-4', name: 'anthropic/claude-sonnet-4' },
+                                { modelId: 'openrouter:openai/gpt-5', name: 'openai/gpt-5' }
+                            ]
                         }
-                    }
-                });
-                expect(loadedId).toBe('hermes-ok');
-                expect(internal.activeSessionId).toBe('hermes-ok');
-                expect(backend.getSessionModelsMetadata('hermes-ok')).toEqual({
-                    currentModelId: 'custom:magpie:qwen-plus',
-                    availableModels: [{ modelId: 'custom:magpie:qwen-plus', name: 'qwen-plus' }]
-                });
-            } finally {
-                retryOptions.maxAttempts = originalMaxAttempts;
-                await backend.disconnect();
-            }
+                    };
+                }
+                if (method === 'session/set_model') {
+                    return {};
+                }
+                return {};
+            });
+            const backend = new AcpSdkBackend({ command: 'hermes', args: ['acp'], flavor: 'hermes' });
+            (backend as unknown as { transport: { sendRequest: typeof sendRequest; close: () => Promise<boolean> } }).transport = {
+                sendRequest,
+                close: async () => true
+            };
+
+            const sid = await backend.newSession({ cwd: '/tmp/project', mcpServers: [] });
+            await backend.setModel(sid, 'openrouter:openai/gpt-5', { flavor: 'hermes' });
+            expect(backend.getSessionModelsMetadata(sid)?.currentModelId).toBe('openrouter:openai/gpt-5');
+            await backend.disconnect();
         });
     });
 });

@@ -71,7 +71,6 @@ export const RPC_METHODS = {
     ListDshModels: 'listDshModels',
     ListDshModelsForMachine: 'listDshModelsForMachine',
     ListHermesModels: 'listHermesModels',
-    ListHermesModelsForMachine: 'listHermesModelsForMachine',
     ListOpencodeReasoningEffortOptions: 'listOpencodeReasoningEffortOptions',
     ListAgyModels: 'listAgyModels',
     ListClaudeModels: 'listClaudeModels',

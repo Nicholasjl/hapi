@@ -136,9 +136,9 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
     public var geminiSessionId: String?
     public var opencodeSessionId: String?
     public var grokSessionId: String?
+    public var hermesSessionId: String?
     public var agySessionId: String?
     public var cursorSessionId: String?
-    public var hermesSessionId: String?
     public var kimiSessionId: String?
     public var copilotSessionId: String?
     public var piSessionId: String?
@@ -174,9 +174,9 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
         geminiSessionId: String? = nil,
         opencodeSessionId: String? = nil,
         grokSessionId: String? = nil,
+        hermesSessionId: String? = nil,
         agySessionId: String? = nil,
         cursorSessionId: String? = nil,
-        hermesSessionId: String? = nil,
         kimiSessionId: String? = nil,
         copilotSessionId: String? = nil,
         piSessionId: String? = nil,
@@ -207,9 +207,9 @@ public struct SessionMetadata: Codable, Equatable, Sendable {
         self.geminiSessionId = geminiSessionId
         self.opencodeSessionId = opencodeSessionId
         self.grokSessionId = grokSessionId
+        self.hermesSessionId = hermesSessionId
         self.agySessionId = agySessionId
         self.cursorSessionId = cursorSessionId
-        self.hermesSessionId = hermesSessionId
         self.kimiSessionId = kimiSessionId
         self.copilotSessionId = copilotSessionId
         self.piSessionId = piSessionId
