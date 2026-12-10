@@ -357,6 +357,7 @@ type AgyTurn = {
 function createIdleWakeupTurn(turnStartStepIndex: number, priorBackgroundCallIds: string[]): AgyTurn {
     return {
         internalWakeup: true,
+        bgCommandLines: new Map(),
         deliveryIndeterminate: false,
         modeHash: '',
         steerConfigKey: '',
