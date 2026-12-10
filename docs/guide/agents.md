@@ -468,6 +468,17 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   HAPI uses a cleaned first-prompt preview. On ACP each response's
   details show the turn's token usage.
 
+  **Running `agy --print` from a Windows Codex session:** This launches a
+  shell command, not a HAPI peer. If Codex reports `blocked by policy` before
+  process creation, changing the AGY peer's permission mode won't help. To
+  check the launch path without sending project data, set the shell tool's
+  working directory to an existing empty directory and run just
+  `agy.exe --sandbox --print "Reply OK"`. Keep directory setup and cleanup
+  out of the invocation. A quota error from AGY means the launch worked,
+  not that the review completed. If Codex rejects the standalone command,
+  inspect the runner's policy; don't retry denied review material through
+  another wrapper.
+
   Remote-only — there is no local terminal input path or PTY/TUI wrapper. MCP
   servers are loaded natively from `~/.gemini/config/mcp_config.json` or
   workspace `.agents/mcp_config.json`, and over ACP HAPI attaches its own
