@@ -10,6 +10,7 @@ import { upsertSessionExternalRef } from '@/api/upsertSessionExternalRef'
 import { fetchGithubPrAwarenessEnabled } from '@/api/fetchGithubPrAwareness'
 import * as peerMessages from '@/modules/pingPeer/pingPeer'
 import * as peerSpawn from '@/modules/spawnPeer/spawnPeer'
+import * as generatedImages from '@/modules/common/generatedImages'
 import {
     applyHubAgentTitlePolicy,
     resetAgentTitlePolicyForTests
@@ -276,7 +277,7 @@ describe('startHappyServer skill_lookup', () => {
                 arguments: { sessionIdPrefix: 'peer-id', message: 'hello', ...(deliveryMode ? { deliveryMode } : {}) }
             }) as ToolResult
             expect(result.isError).toBe(false)
-            expect(ping).toHaveBeenCalledWith({ sessionIdPrefix: 'peer-id', message: 'hello', deliveryMode, wake: false })
+            expect(ping).toHaveBeenCalledWith({ sessionIdPrefix: 'peer-id', message: 'hello', deliveryMode, wake: false, signal: expect.any(AbortSignal) })
             expect(result.content?.[0]?.text).toBe(delivery === 'accepted'
                 ? 'Accepted for peer-id (Peer) localId=ping-peer-test — delivery shows in the recipient chat when its runtime consumes it'
                 : `${delivery} to peer-id (Peer) localId=ping-peer-test`)
@@ -325,7 +326,7 @@ describe('startHappyServer skill_lookup', () => {
             }) as ToolResult
             expect(result.isError).toBe(false)
             expect(ping).toHaveBeenCalledWith({
-                sessionIdPrefix: 'peer-id', message: 'take over the build', deliveryMode: undefined, wake: true
+                sessionIdPrefix: 'peer-id', message: 'take over the build', deliveryMode: undefined, wake: true, signal: expect.any(AbortSignal)
             })
             expect(result.content?.[0]?.text).toContain('(resumed)')
         } finally {
@@ -1320,5 +1321,398 @@ describe('startHappyServer peer tools kill switch', () => {
             'session_job',
             'session_waiting',
         ]))
+    })
+})
+
+describe('startHappyServer server-side authorizeToolCall gate', () => {
+    let client: Client | null = null
+    let stopServer: (() => void) | null = null
+
+    afterEach(async () => {
+        await client?.close()
+        client = null
+        stopServer?.()
+        stopServer = null
+        vi.restoreAllMocks()
+    })
+
+    it('blocks denied or throwing authorizations before tool execution and allows approved calls', async () => {
+        const inspectSpy = vi.spyOn(peerMessages, 'inspectPeer').mockResolvedValue({
+            session: {
+                id: 'peer-1234',
+                active: true,
+                updatedAt: 1000,
+                metadata: { name: 'Peer', flavor: 'codex', path: '/repo', host: 'host-a' }
+            },
+            messages: []
+        } as unknown as Awaited<ReturnType<typeof peerMessages.inspectPeer>>)
+        mockFetchGithubPrAwarenessEnabled.mockResolvedValue(true)
+        mockUpsertSessionExternalRef.mockResolvedValue({ ok: true, status: 200, externalRefs: [] })
+
+        const decisions = new Map<string, { approved: boolean; reason?: string } | Error>([
+            ['inspect_peer', { approved: false, reason: 'User denied inspect_peer' }],
+            ['link_pr', new Error('permission handler unavailable')]
+        ])
+        const sessionClient = {
+            sessionId: 'agy-session-1',
+            getMetadata: () => ({ name: 'Agy', path: '/repo', flavor: 'agy' }),
+            updateMetadata: vi.fn(),
+            sendAgentMessage: vi.fn(),
+            sendClaudeSessionMessage: vi.fn()
+        } as unknown as ApiSessionClient
+
+        const server = await startHappyServer(sessionClient, {
+            enableLinkPr: true,
+            authorizeToolCall: async (toolName) => {
+                const outcome = decisions.get(toolName)
+                if (outcome instanceof Error) throw outcome
+                return outcome ?? { approved: true }
+            }
+        })
+        stopServer = server.stop
+
+        client = new Client({ name: 'hapi-auth-gate-test', version: '1.0.0' }, { capabilities: {} })
+        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+
+        const denied = await client.callTool({
+            name: 'inspect_peer',
+            arguments: { sessionIdPrefix: 'peer-1234' }
+        }) as ToolResult
+        expect(denied.isError).toBe(true)
+        expect(denied.content?.[0]?.text).toContain('User denied inspect_peer')
+        expect(inspectSpy).not.toHaveBeenCalled()
+
+        const failedClosed = await client.callTool({
+            name: 'link_pr',
+            arguments: { url: 'https://github.com/tiann/hapi/pull/2562' }
+        }) as ToolResult
+        expect(failedClosed.isError).toBe(true)
+        expect(failedClosed.content?.[0]?.text).toContain('permission handler unavailable')
+        expect(mockUpsertSessionExternalRef).not.toHaveBeenCalled()
+
+        decisions.set('inspect_peer', { approved: true })
+        const allowed = await client.callTool({
+            name: 'inspect_peer',
+            arguments: { sessionIdPrefix: 'peer-1234' }
+        }) as ToolResult
+        expect(allowed.isError).toBe(false)
+        expect(inspectSpy).toHaveBeenCalledOnce()
+    })
+
+    it('aborts the authorizer signal when the server stops while approval is pending', async () => {
+        let observedSignal: AbortSignal | undefined
+        let enteredAuth!: () => void
+        const authEntered = new Promise<void>((resolve) => { enteredAuth = resolve })
+
+        const sessionClient = {
+            sessionId: 'agy-session-2',
+            getMetadata: () => ({}),
+            updateMetadata: vi.fn(),
+            sendAgentMessage: vi.fn(),
+            sendClaudeSessionMessage: vi.fn()
+        } as unknown as ApiSessionClient
+
+        const server = await startHappyServer(sessionClient, {
+            enableLinkPr: false,
+            authorizeToolCall: (_toolName, _args, { signal }) => {
+                observedSignal = signal
+                enteredAuth()
+                return new Promise((resolve) => {
+                    signal?.addEventListener('abort', () => resolve({ approved: false, reason: 'stopped' }), { once: true })
+                })
+            }
+        })
+        stopServer = server.stop
+
+        client = new Client({ name: 'hapi-auth-stop-test', version: '1.0.0' }, { capabilities: {} })
+        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+
+        const pendingCall = client.callTool({
+            name: 'inspect_peer',
+            arguments: { sessionIdPrefix: 'peer-1234' }
+        }).catch(() => undefined)
+
+        await authEntered
+        expect(observedSignal?.aborted).toBe(false)
+        server.stop()
+        stopServer = null
+        expect(observedSignal?.aborted).toBe(true)
+        await client.close()
+        client = null
+        await pendingCall
+    })
+
+    it('keeps cancellation connected to an approved spawn during preflight', async () => {
+        let observedSignal: AbortSignal | undefined
+        let entered!: () => void
+        const enteredPreflight = new Promise<void>((resolve) => { entered = resolve })
+        const spawn = vi.spyOn(peerSpawn, 'spawnPeer').mockImplementation(async (options) => {
+            observedSignal = options.signal
+            entered()
+            await new Promise<void>((resolve) => options.signal?.addEventListener('abort', () => resolve(), { once: true }))
+            throw new Error('cancelled before spawn')
+        })
+        const sessionClient = {
+            sessionId: 'agy-session',
+            getMetadata: () => ({ path: '/repo', name: 'Agy' }),
+            updateMetadata: vi.fn(),
+            sendAgentMessage: vi.fn(),
+            sendClaudeSessionMessage: vi.fn()
+        } as unknown as ApiSessionClient
+        const server = await startHappyServer(sessionClient, {
+            enableLinkPr: false,
+            authorizeToolCall: async () => ({ approved: true })
+        })
+        stopServer = server.stop
+        client = new Client({ name: 'hapi-spawn-abort-test', version: '1.0.0' }, { capabilities: {} })
+        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+        const call = client.callTool({ name: 'spawn_peer', arguments: { directory: '/repo', message: 'work' } }).catch(() => undefined)
+        await enteredPreflight
+        expect(spawn).toHaveBeenCalledOnce()
+        expect(observedSignal?.aborted).toBe(false)
+        server.stop()
+        stopServer = null
+        expect(observedSignal?.aborted).toBe(true)
+        await client.close()
+        client = null
+        await call
+    })
+
+    it.each(['display_image', 'display_video', 'display_media'] as const)(
+        'does not publish %s after cancellation during file reading', async (tool) => {
+            let release!: () => void
+            let entered!: () => void
+            const gate = new Promise<void>((resolve) => { release = resolve })
+            const reading = new Promise<void>((resolve) => { entered = resolve })
+            vi.spyOn(generatedImages, 'readBoundedRegularFile').mockImplementation(async () => {
+                entered()
+                await gate
+                return Buffer.from([1])
+            })
+            vi.spyOn(generatedImages, 'detectImageMimeType').mockReturnValue('image/png')
+            vi.spyOn(generatedImages, 'detectVideoMimeType').mockReturnValue('video/mp4')
+            vi.spyOn(generatedImages, 'detectDisplayMediaMimeType').mockReturnValue('image/png')
+            const register = vi.spyOn(generatedImages, 'registerGeneratedImage')
+            const sendAgentMessage = vi.fn()
+            const sessionClient = {
+                sessionId: 'agy-session', getMetadata: () => ({}), updateMetadata: vi.fn(),
+                sendAgentMessage, sendClaudeSessionMessage: vi.fn()
+            } as unknown as ApiSessionClient
+            const server = await startHappyServer(sessionClient, {
+                enableLinkPr: false, authorizeToolCall: async () => ({ approved: true })
+            })
+            stopServer = server.stop
+            client = new Client({ name: 'media-abort-test', version: '1.0.0' }, { capabilities: {} })
+            await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+            const call = client.callTool({ name: tool, arguments: { path: '/image' } }).catch(() => undefined)
+            await reading
+            server.stop()
+            stopServer = null
+            release()
+            await client.close()
+            client = null
+            await call
+            expect(register).not.toHaveBeenCalled()
+            expect(sendAgentMessage).not.toHaveBeenCalled()
+        }
+    )
+
+    it('does not publish a PR link after cancellation during the awareness check', async () => {
+        let authorized = false
+        let entered!: () => void
+        let release!: () => void
+        const checking = new Promise<void>((resolve) => { entered = resolve })
+        const gate = new Promise<void>((resolve) => { release = resolve })
+        mockFetchGithubPrAwarenessEnabled.mockImplementation(async () => {
+            if (authorized) {
+                entered()
+                await gate
+            }
+            return true
+        })
+        const sessionClient = {
+            sessionId: 'agy-session', getMetadata: () => ({}), updateMetadata: vi.fn(),
+            sendAgentMessage: vi.fn(), sendClaudeSessionMessage: vi.fn()
+        } as unknown as ApiSessionClient
+        const server = await startHappyServer(sessionClient, {
+            awarenessPollMs: 0,
+            authorizeToolCall: async () => { authorized = true; return { approved: true } }
+        })
+        stopServer = server.stop
+        client = new Client({ name: 'pr-abort-test', version: '1.0.0' }, { capabilities: {} })
+        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+        const call = client.callTool({ name: 'link_pr', arguments: { url: 'https://github.com/tiann/hapi/pull/2849' } }).catch(() => undefined)
+        await checking
+        server.stop()
+        stopServer = null
+        release()
+        await client.close()
+        client = null
+        await call
+        expect(mockUpsertSessionExternalRef).not.toHaveBeenCalled()
+        mockFetchGithubPrAwarenessEnabled.mockReset().mockResolvedValue(false)
+    })
+
+    it('does not rename after cancellation during metadata refresh', async () => {
+        let entered!: () => void
+        let release!: () => void
+        const refreshing = new Promise<void>((resolve) => { entered = resolve })
+        const gate = new Promise<void>((resolve) => { release = resolve })
+        const updateMetadata = vi.fn()
+        const sessionClient = {
+            sessionId: 'agy-session', getMetadata: () => ({}), updateMetadata,
+            refreshMetadata: async () => { entered(); await gate; return true },
+            flushMetadata: vi.fn(async () => true),
+            sendAgentMessage: vi.fn(), sendClaudeSessionMessage: vi.fn()
+        } as unknown as ApiSessionClient
+        const server = await startHappyServer(sessionClient, {
+            enableLinkPr: false, authorizeToolCall: async () => ({ approved: true })
+        })
+        stopServer = server.stop
+        client = new Client({ name: 'title-abort-test', version: '1.0.0' }, { capabilities: {} })
+        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+        const call = client.callTool({ name: 'change_title', arguments: { title: 'late rename' } }).catch(() => undefined)
+        await refreshing
+        server.stop()
+        stopServer = null
+        release()
+        await client.close()
+        client = null
+        await call
+        expect(updateMetadata.mock.calls.map(([update]) => (update as (meta: object) => { name?: string })({}).name)).not.toContain('late rename')
+    })
+
+    it.each(['ping_peer', 'spawn_peer'] as const)('does not start reply forwarding for cancelled %s', async (tool) => {
+        let entered!: () => void
+        let release!: () => void
+        const pending = new Promise<void>((resolve) => { entered = resolve })
+        const gate = new Promise<void>((resolve) => { release = resolve })
+        const peerResult = { sessionId: 'peer-id', name: 'peer', localId: 'msg-id', flavor: 'codex' as const }
+        if (tool === 'ping_peer') {
+            vi.spyOn(peerMessages, 'pingPeer').mockImplementation(async () => {
+                entered(); await gate
+                return { ...peerResult, resumed: false, delivery: 'accepted' }
+            })
+        } else {
+            vi.spyOn(peerSpawn, 'spawnPeer').mockImplementation(async () => {
+                entered(); await gate
+                return peerResult
+            })
+        }
+        const forward = vi.spyOn(peerMessages, 'forwardPeerReply').mockResolvedValue()
+        const sessionClient = {
+            sessionId: 'agy-session', getMetadata: () => ({ path: '/repo' }), updateMetadata: vi.fn(),
+            sendAgentMessage: vi.fn(), sendClaudeSessionMessage: vi.fn()
+        } as unknown as ApiSessionClient
+        const server = await startHappyServer(sessionClient, {
+            enableLinkPr: false, authorizeToolCall: async () => ({ approved: true })
+        })
+        stopServer = server.stop
+        client = new Client({ name: 'reply-abort-test', version: '1.0.0' }, { capabilities: {} })
+        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+        const args = tool === 'ping_peer'
+            ? { sessionIdPrefix: 'peer', message: 'work', replyVia: 'caller' }
+            : { directory: '/repo', message: 'work', replyVia: 'caller' }
+        const call = client.callTool({ name: tool, arguments: args }).catch(() => undefined)
+        await pending
+        server.stop()
+        stopServer = null
+        release()
+        await client.close()
+        client = null
+        await call
+        expect(forward).not.toHaveBeenCalled()
+    })
+
+    it('aborts pending approval and skips tool execution when the HTTP caller disconnects mid-approval', async () => {
+        const inspectSpy = vi.spyOn(peerMessages, 'inspectPeer').mockResolvedValue({
+            session: {
+                id: 'peer-disconnect',
+                active: true,
+                updatedAt: 1000,
+                metadata: { name: 'Peer', flavor: 'codex', path: '/repo', host: 'host-a' }
+            },
+            messages: []
+        } as unknown as Awaited<ReturnType<typeof peerMessages.inspectPeer>>)
+
+        let observedSignal: AbortSignal | undefined
+        let enteredAuth!: () => void
+        let resolveAuth!: (value: { approved: true }) => void
+        const authEntered = new Promise<void>((resolve) => { enteredAuth = resolve })
+        const authDeferred = new Promise<{ approved: true }>((resolve) => { resolveAuth = resolve })
+
+        const sessionClient = {
+            sessionId: 'agy-session-disconnect',
+            getMetadata: () => ({}),
+            updateMetadata: vi.fn(),
+            sendAgentMessage: vi.fn(),
+            sendClaudeSessionMessage: vi.fn()
+        } as unknown as ApiSessionClient
+
+        const server = await startHappyServer(sessionClient, {
+            enableLinkPr: false,
+            authorizeToolCall: (_toolName, _args, { signal }) => {
+                observedSignal = signal
+                enteredAuth()
+                return authDeferred
+            }
+        })
+        stopServer = server.stop
+
+        // Initialize an MCP HTTP session first so we can issue a raw POST tool call and abort its socket.
+        const initRes = await fetch(server.url, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                accept: 'application/json, text/event-stream'
+            },
+            body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'initialize',
+                params: {
+                    protocolVersion: '2025-03-26',
+                    capabilities: {},
+                    clientInfo: { name: 'disconnect-test', version: '1.0.0' }
+                }
+            })
+        })
+        expect(initRes.status).toBe(200)
+        const mcpSessionId = initRes.headers.get('mcp-session-id')
+        expect(mcpSessionId).toBeTruthy()
+        await initRes.text()
+
+        const fetchAbort = new AbortController()
+        const callPromise = fetch(server.url, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                accept: 'application/json, text/event-stream',
+                'mcp-session-id': mcpSessionId!
+            },
+            body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 2,
+                method: 'tools/call',
+                params: {
+                    name: 'inspect_peer',
+                    arguments: { sessionIdPrefix: 'peer-disconnect' }
+                }
+            }),
+            signal: fetchAbort.signal
+        }).catch(() => undefined)
+
+        await authEntered
+        expect(observedSignal?.aborted).toBe(false)
+
+        // Drop the HTTP connection while approval is still pending (no MCP notifications/cancelled).
+        fetchAbort.abort()
+        await callPromise
+        await vi.waitFor(() => expect(observedSignal?.aborted).toBe(true))
+
+        // Even if a stale approval resolves after disconnect, the tool handler must never run.
+        resolveAuth({ approved: true })
+        await new Promise((resolve) => setTimeout(resolve, 30))
+        expect(inspectSpy).not.toHaveBeenCalled()
     })
 })

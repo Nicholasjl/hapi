@@ -77,6 +77,7 @@ export class SpawnPeerError extends Error {
 export type SpawnPeerOptions = {
     directory: string
     message: string
+    signal?: AbortSignal
     name?: string
     agent?: AgentFlavor
     model?: string
@@ -633,6 +634,7 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
     }
 
     onProgress?.(`spawning agent=${resolved.agent} permission=${resolved.permissionMode} type=${sessionType} dir=${directory}`)
+    options.signal?.throwIfAborted()
     const spawnResponse = await http.post(
         `${apiUrl}/api/machines/${encodeURIComponent(machineId)}/spawn`,
         spawnBody,
@@ -656,6 +658,12 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
         throw new SpawnPeerError('spawn_failed', `spawn failed: ${detail}`)
     }
     onProgress?.(`spawned ${sessionId}`)
+    const throwIfSpawnCancelled = () => {
+        if (options.signal?.aborted) {
+            throw new SpawnPeerError('send_failed', `Spawn cancelled before remit delivery; left child running - inspect or archive ${sessionId}`)
+        }
+    }
+    throwIfSpawnCancelled()
 
     let renamed = false
     if (requestedName) {
@@ -680,6 +688,7 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
         }
     }
 
+    throwIfSpawnCancelled()
     onProgress?.(`delivering remit (${message.length} chars) via ping-peer path...`)
     let pingResult: { sessionId: string; name: string; localId: string } | undefined
     let deliveryError: unknown
@@ -696,9 +705,11 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
             http,
             sleep,
             now,
-            onProgress
+            onProgress,
+            signal: options.signal
         })
     } catch (error) {
+        if (options.signal?.aborted && error === options.signal.reason) throwIfSpawnCancelled()
         deliveryError = error
     }
 

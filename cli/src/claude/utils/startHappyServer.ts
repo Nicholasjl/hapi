@@ -3,6 +3,7 @@
  * Provides HAPI CLI specific tools including chat session title management
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createServer, type IncomingMessage } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -104,6 +105,16 @@ export type HapiMcpToolName =
     | 'session_waiting'
     | 'skill_lookup';
 
+export type HapiMcpToolApprovalResult =
+    | { approved: true }
+    | { approved: false; reason?: string };
+
+export type HapiMcpToolAuthorizer = (
+    toolName: HapiMcpToolName,
+    args: Record<string, unknown>,
+    context: { signal?: AbortSignal }
+) => Promise<HapiMcpToolApprovalResult> | HapiMcpToolApprovalResult;
+
 type StartHappyServerOptions = {
     /**
      * When true (default), change_title writes metadata.name (web rename
@@ -140,6 +151,12 @@ type StartHappyServerOptions = {
      * the historical behavior where launchers choose through the other flags.
      */
     enabledTools?: readonly HapiMcpToolName[];
+    /**
+     * Optional server-side authorization gate evaluated before executing any
+     * registered HAPI MCP tool. Used on runtimes (e.g. Antigravity ACP) that
+     * may invoke MCP tools without sending an ACP permission request first.
+     */
+    authorizeToolCall?: HapiMcpToolAuthorizer;
 };
 
 /**
@@ -184,6 +201,32 @@ export function toClaudeAllowedHapiMcpTools(toolNames: string[]): string[] {
 
 type LinkPrMode = boolean | 'dynamic'
 
+function linkAbortSignals(
+    ...signals: Array<AbortSignal | undefined>
+): { signal: AbortSignal; cleanup: () => void } {
+    const controller = new AbortController();
+    const active = signals.filter((signal): signal is AbortSignal => signal !== undefined);
+    for (const signal of active) {
+        if (signal.aborted) {
+            controller.abort(signal.reason);
+            return { signal: controller.signal, cleanup: () => {} };
+        }
+    }
+    const listeners = active.map((signal) => {
+        const onAbort = () => controller.abort(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+        return () => signal.removeEventListener('abort', onAbort);
+    });
+    return {
+        signal: controller.signal,
+        cleanup: () => {
+            for (const remove of listeners) {
+                remove();
+            }
+        }
+    };
+}
+
 function createHapiMcpServer(
     client: ApiSessionClient,
     emitTitleSummary: boolean,
@@ -197,17 +240,71 @@ function createHapiMcpServer(
     skillLookup: StartHappyServerOptions['skillLookup'],
     workingDirectory: string | undefined,
     enabledTools: ReadonlySet<HapiMcpToolName>,
-    onChangeTitle?: StartHappyServerOptions['onChangeTitle']
+    onChangeTitle?: StartHappyServerOptions['onChangeTitle'],
+    authorizeToolCall?: HapiMcpToolAuthorizer,
+    serverAbortSignal?: AbortSignal,
+    requestAbortStorage?: AsyncLocalStorage<AbortSignal>
 ): {
     mcp: McpServer
     setLinkPrVisible?: (enabled: boolean) => void
 } {
+    const wrapWithAuthorizer = (name: HapiMcpToolName, toolHandler: any) => {
+        if (!authorizeToolCall) {
+            return toolHandler;
+        }
+        return async (args: Record<string, unknown>, extra?: { signal?: AbortSignal }) => {
+            const linked = linkAbortSignals(
+                serverAbortSignal,
+                extra?.signal,
+                requestAbortStorage?.getStore()
+            );
+            try {
+                try {
+                    if (linked.signal.aborted) {
+                        return {
+                            content: [{ type: 'text' as const, text: `Request cancelled before executing ${name}` }],
+                            isError: true,
+                        };
+                    }
+                    const decision = await authorizeToolCall(name, args ?? {}, { signal: linked.signal });
+                    if (linked.signal.aborted) {
+                        return {
+                            content: [{
+                                type: 'text' as const,
+                                text: decision.approved
+                                    ? `Request cancelled before executing ${name}`
+                                    : (decision.reason?.trim() || `Request cancelled before executing ${name}`),
+                            }],
+                            isError: true,
+                        };
+                    }
+                    if (!decision.approved) {
+                        return {
+                            content: [{ type: 'text' as const, text: decision.reason?.trim() || `Permission denied for ${name}` }],
+                            isError: true,
+                        };
+                    }
+                } catch (error) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    logger.debug(`[hapiMCP] Authorization failed for ${name}:`, message);
+                    return {
+                        content: [{ type: 'text' as const, text: `Permission check failed for ${name}: ${message}` }],
+                        isError: true,
+                    };
+                }
+                return await toolHandler(args, { ...extra, signal: linked.signal });
+            } finally {
+                linked.cleanup();
+            }
+        };
+    };
+
     const registerTool = (name: HapiMcpToolName, config: any, handler: any): void => {
         if (enabledTools.has(name)) {
-            mcp.registerTool<any, any>(name, config, handler);
+            mcp.registerTool<any, any>(name, config, wrapWithAuthorizer(name, handler));
         }
     };
-    const handler = async (title: string) => {
+    const handler = async (title: string, signal?: AbortSignal) => {
         logger.debug('[hapiMCP] Changing title to:', title);
         try {
             const normalized = normalizeSessionDisplayTitle(title);
@@ -224,7 +321,8 @@ function createHapiMcpServer(
                 // Parent-thread mcp_tool_call_end applies the rename later.
                 return { success: true };
             }
-            if (!applySessionDisplayRename(client, title)) {
+            signal?.throwIfAborted();
+            if (!applySessionDisplayRename(client, title, { signal })) {
                 return { success: false, error: 'Title must not be empty' };
             }
             if (!await client.flushMetadata()) {
@@ -242,6 +340,7 @@ function createHapiMcpServer(
                 return { success: false, error: 'Title update could not be confirmed by the Hub.' };
             }
             if (onChangeTitle) {
+                signal?.throwIfAborted();
                 onChangeTitle(normalized);
                 if (!await client.flushMetadata()) {
                     return { success: false, error: 'Title update could not be confirmed by the Hub.' };
@@ -299,13 +398,15 @@ function createHapiMcpServer(
      */
     const settleReply = async (
         args: { waitForReply?: boolean; replyVia?: PeerReplyVia },
-        task: { sessionId: string; localId?: string; flavor?: string | null }
+        task: { sessionId: string; localId?: string; flavor?: string | null },
+        signal?: AbortSignal
     ): Promise<string> => {
         const via = resolveReplyVia({ replyVia: args.replyVia, waitForReply: args.waitForReply });
         if (!via) return '';
         const settled = await settlePeerReply({
             via,
             task,
+            signal,
             callerSessionId: client.sessionId,
             onHubRefusal: 'forward',
             flavorSupported: supportsPeerReply(task.flavor),
@@ -378,7 +479,8 @@ function createHapiMcpServer(
     async function displayInlineMedia(
         args: { path: string; title?: string },
         mediaKind: 'image' | 'video' | 'media',
-        toolName: 'display_image' | 'display_video' | 'display_media'
+        toolName: 'display_image' | 'display_video' | 'display_media',
+        signal?: AbortSignal
     ) {
         const bytes = await readBoundedRegularFile(args.path, maxInlineMediaBytes);
         const mimeType = mediaKind === 'video'
@@ -390,6 +492,7 @@ function createHapiMcpServer(
             throw new Error(mediaKind === 'video' ? 'Unsupported video content' : 'Unsupported image content');
         }
 
+        signal?.throwIfAborted();
         const media = registerGeneratedImage({
             id: randomUUID(),
             path: args.path,
@@ -420,8 +523,8 @@ function createHapiMcpServer(
             description: CHANGE_TITLE_TOOL_DESCRIPTION,
             title: 'Change Chat Title',
             inputSchema: changeTitleInputSchema,
-        }, async (args: { title: string }) => {
-            const response = await handler(args.title);
+        }, async (args: { title: string }, extra?: { signal?: AbortSignal }) => {
+            const response = await handler(args.title, extra?.signal);
             logger.debug('[hapiMCP] Response:', response);
             const displayTitle = normalizeSessionDisplayTitle(args.title) ?? args.title;
 
@@ -462,7 +565,7 @@ function createHapiMcpServer(
             description: 'Attach the current HAPI session to a GitHub pull request. Call as soon as you open, adopt, or are handed a PR for this session\'s work. Requires hub githubPrAwareness. Self-session only.',
             title: 'Link Pull Request',
             inputSchema: linkPrInputSchema,
-        }, async (args: { url?: string; repo?: string; number?: number; role?: 'primary' | 'secondary' }) => {
+        }, wrapWithAuthorizer('link_pr', async (args: { url?: string; repo?: string; number?: number; role?: 'primary' | 'secondary' }, extra?: { signal?: AbortSignal }) => {
             if (enableLinkPr === 'dynamic') {
                 const awarenessEnabled = await fetchGithubPrAwarenessEnabled();
                 if (!awarenessEnabled) {
@@ -496,6 +599,7 @@ function createHapiMcpServer(
             })
 
             try {
+                extra?.signal?.throwIfAborted()
                 const response = await upsertSessionExternalRef(client.sessionId, ref)
                 if (!response.ok) {
                     throw new Error(response.error ?? `HTTP ${response.status}`)
@@ -523,7 +627,7 @@ function createHapiMcpServer(
                     isError: true,
                 }
             }
-        });
+        }));
         if (enableLinkPr === 'dynamic') {
             linkPrTool.disable();
             // MCP SDK 1.25.1 enable()/disable() always emit tools/list_changed —
@@ -540,11 +644,11 @@ function createHapiMcpServer(
         description: DISPLAY_IMAGE_TOOL_DESCRIPTION,
         title: 'Display Image',
         inputSchema: displayImageInputSchema,
-    }, async (args: { path: string; title?: string }) => {
+    }, async (args: { path: string; title?: string }, extra?: { signal?: AbortSignal }) => {
         logger.debug('[hapiMCP] Display image:', args.path);
 
         try {
-            const image = await displayInlineMedia(args, 'image', 'display_image');
+            const image = await displayInlineMedia(args, 'image', 'display_image', extra?.signal);
 
             return {
                 content: [
@@ -574,11 +678,11 @@ function createHapiMcpServer(
         description: DISPLAY_VIDEO_TOOL_DESCRIPTION,
         title: 'Display Video',
         inputSchema: displayVideoInputSchema,
-    }, async (args: { path: string; title?: string }) => {
+    }, async (args: { path: string; title?: string }, extra?: { signal?: AbortSignal }) => {
         logger.debug('[hapiMCP] Display video:', args.path);
 
         try {
-            const video = await displayInlineMedia(args, 'video', 'display_video');
+            const video = await displayInlineMedia(args, 'video', 'display_video', extra?.signal);
 
             return {
                 content: [
@@ -608,11 +712,11 @@ function createHapiMcpServer(
         description: DISPLAY_MEDIA_TOOL_DESCRIPTION,
         title: 'Display Media',
         inputSchema: displayMediaInputSchema,
-    }, async (args: { path: string; title?: string }) => {
+    }, async (args: { path: string; title?: string }, extra?: { signal?: AbortSignal }) => {
         logger.debug('[hapiMCP] Display media:', args.path);
 
         try {
-            const media = await displayInlineMedia(args, 'media', 'display_media');
+            const media = await displayInlineMedia(args, 'media', 'display_media', extra?.signal);
             return {
                 content: [{ type: 'text' as const, text: `Displayed media: ${media.fileName}` }],
                 isError: false,
@@ -644,9 +748,9 @@ function createHapiMcpServer(
         description: SESSION_WAITING_TOOL_DESCRIPTION,
         title: 'Session Waiting (External Block)',
         inputSchema: sessionWaitingInputSchema,
-    }, async (args: SessionWaitingToolArgs) => {
+    }, async (args: SessionWaitingToolArgs, extra?: { signal?: AbortSignal }) => {
         logger.debug('[hapiMCP] session_waiting:', args.action, args.reason);
-        const result = await handleSessionWaitingTool(args, client);
+        const result = await handleSessionWaitingTool(args, client, extra?.signal);
         return {
             content: [{ type: 'text' as const, text: result.text }],
             isError: result.isError,
@@ -658,7 +762,7 @@ function createHapiMcpServer(
             description: PING_PEER_TOOL_DESCRIPTION,
             title: 'Ping Peer Session',
             inputSchema: pingPeerInputSchema,
-        }, async (args: { sessionIdPrefix: string; message: string; deliveryMode?: PeerDeliveryMode; wake?: boolean; waitForReply?: boolean; replyVia?: PeerReplyVia }) => {
+        }, async (args: { sessionIdPrefix: string; message: string; deliveryMode?: PeerDeliveryMode; wake?: boolean; waitForReply?: boolean; replyVia?: PeerReplyVia }, extra?: { signal?: AbortSignal }) => {
             logger.debug('[hapiMCP] ping_peer:', args.sessionIdPrefix);
             try {
                 const result = await pingPeer({
@@ -666,8 +770,9 @@ function createHapiMcpServer(
                     message: args.message,
                     deliveryMode: args.deliveryMode,
                     wake: args.wake === true,
+                    signal: extra?.signal,
                 });
-                const replyNote = await settleReply(args, result);
+                const replyNote = await settleReply(args, result, extra?.signal);
                 return {
                     content: [
                         {
@@ -714,7 +819,7 @@ function createHapiMcpServer(
             permissionMode?: string
             waitForReply?: boolean
             replyVia?: PeerReplyVia
-        }) => {
+        }, extra?: { signal?: AbortSignal }) => {
             logger.debug('[hapiMCP] spawn_peer:', args.directory, args.machine ? `machine=${args.machine}` : '');
             try {
                 const metadata = client.getMetadata()
@@ -740,12 +845,13 @@ function createHapiMcpServer(
                         agentSessionId: summaryMeta?.agentSessionId ?? null,
                     },
                     requireParent: true,
+                    signal: extra?.signal,
                 });
                 return {
                     content: [
                         {
                             type: 'text' as const,
-                            text: `Spawned ${result.sessionId} (${result.name})${await settleReply(args, result)}`,
+                            text: `Spawned ${result.sessionId} (${result.name})${await settleReply(args, result, extra?.signal)}`,
                         },
                     ],
                     isError: false,
@@ -948,6 +1054,8 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
     const transports = new Map<string, StreamableHTTPServerTransport>();
     const mcps = new Map<string, McpServer>();
     const linkPrVisibilitySyncers = new Set<(enabled: boolean) => void>();
+    const serverAbortController = new AbortController();
+    const requestAbortStorage = new AsyncLocalStorage<AbortSignal>();
 
     const syncLinkPrVisibility = async (): Promise<void> => {
         if (linkPrMode !== 'dynamic' || linkPrVisibilitySyncers.size === 0) return;
@@ -966,7 +1074,10 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
             options.skillLookup,
             options.workingDirectory,
             enabledTools,
-            options.onChangeTitle
+            options.onChangeTitle,
+            options.authorizeToolCall,
+            serverAbortController.signal,
+            requestAbortStorage
         );
         if (setLinkPrVisible) {
             linkPrVisibilitySyncers.add(setLinkPrVisible);
@@ -991,6 +1102,13 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
     };
 
     const server = createServer(async (req, res) => {
+        const httpAbortController = new AbortController();
+        const onResponseClose = () => {
+            if (!res.writableEnded) {
+                httpAbortController.abort(new Error('HTTP client disconnected'));
+            }
+        };
+        res.once('close', onResponseClose);
         try {
             const sessionId = readMcpSessionId(req);
             const isNewSession = !sessionId;
@@ -1010,7 +1128,9 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
                 return;
             }
 
-            await transport.handleRequest(req, res);
+            await requestAbortStorage.run(httpAbortController.signal, async () => {
+                await transport.handleRequest(req, res);
+            });
         } catch (error) {
             logger.debug("Error handling request:", error);
             if (!res.headersSent) {
@@ -1018,6 +1138,8 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
             }
         }
     });
+    // Interactive bridge approvals and long peer waits can exceed Node's 5-minute default.
+    server.requestTimeout = 0;
 
     const baseUrl = await new Promise<URL>((resolve) => {
         server.listen(0, "127.0.0.1", () => {
@@ -1048,6 +1170,7 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
         toolNames,
         stop: () => {
             logger.debug('[hapiMCP] Stopping server');
+            serverAbortController.abort();
             if (awarenessPollTimer) {
                 clearInterval(awarenessPollTimer);
                 awarenessPollTimer = undefined;
@@ -1059,6 +1182,7 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
             mcps.clear();
             linkPrVisibilitySyncers.clear();
             server.close();
+            server.closeAllConnections?.();
         }
     };
 }
