@@ -5,7 +5,7 @@ import { io, type Socket } from 'socket.io-client'
 import axios from 'axios'
 import type { ZodType } from 'zod'
 import { logger } from '@/ui/logger'
-import { backoff } from '@/utils/time'
+import { backoff, withRetry } from '@/utils/time'
 import { apiValidationError } from '@/utils/errorUtils'
 import { AsyncLock } from '@/utils/lock'
 import type { RawJSONLines } from '@/claude/types'
@@ -244,6 +244,7 @@ export class ApiSessionClient extends EventEmitter {
     private agentStateLock = new AsyncLock()
     private metadataLock = new AsyncLock()
     private state: ApiSessionClientState
+    private readonly receiptRetries = new AbortController()
     private readonly materializer?: ApiSessionClientOptions['materialize']
     private readonly onMaterialized?: ApiSessionClientOptions['onMaterialized']
     private materializationTask: Promise<boolean> | null = null
@@ -1392,7 +1393,7 @@ if (isReconnect) {
         }, 'droppable')
     }
 
-    emitMessagesConsumed(localIds: string[], options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean }): void {
+    emitMessagesConsumed(localIds: string[], options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean; claimId?: string }): void {
         if (localIds.length === 0) return
         // `clearQueuedThinkingGrace` is an opt-in signal for the hub to drop
         // the 15s queued-thinking grace immediately. Only synchronous handlers
@@ -1400,12 +1401,7 @@ if (isReconnect) {
         // inside `onUserMessage`) should set it — normal queue drains still
         // need the grace so the spinner doesn't flicker between drain and
         // backend.prompt start.
-        const payload: {
-            sid: string
-            localIds: string[]
-            clearQueuedThinkingGrace?: boolean
-            steered?: boolean
-        } = {
+        const payload: Parameters<ClientToServerEvents['messages-consumed']>[0] = {
             sid: this.sessionId,
             localIds
         }
@@ -1414,6 +1410,17 @@ if (isReconnect) {
         }
         if (options?.steered) {
             payload.steered = true
+        }
+        if (options?.claimId) {
+            payload.claimId = options.claimId
+            void withRetry(async () => {
+                if (!this.socket.connected) throw new Error('Waiting for hub connection')
+                const ack = await this.socket.timeout(1500).emitWithAck('messages-consumed', payload)
+                if (!ack?.ok) logger.warn('[API] Hub rejected consumption receipt')
+            }, { signal: this.receiptRetries.signal, minDelay: 500, maxDelay: 5000 }).catch(error => {
+                if (!this.receiptRetries.signal.aborted) logger.warn('[API] Consumption receipt failed', error)
+            })
+            return
         }
         this.emitOrQueue(() => this.socket.emit('messages-consumed', payload))
     }
@@ -1778,6 +1785,7 @@ if (isReconnect) {
             return
         }
         this.state = 'closed'
+        this.receiptRetries.abort()
         this.materializationAbortController?.abort()
         this.materializationAbortController = null
         this.materializationRetryAbortController?.abort()

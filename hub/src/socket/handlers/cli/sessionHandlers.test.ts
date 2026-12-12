@@ -153,6 +153,38 @@ describe('cli session handlers', () => {
         expect(store.messages.getAllMessages(session.id)[0]).toMatchObject({ localId: 'pending', invokedAt: null })
         store.close()
     })
+    it('acknowledges a Hermes receipt after commit and ignores duplicate or superseded claims', () => {
+        const store = new Store(':memory:')
+        const session = store.sessions.getOrCreateSession('receipt', { flavor: 'hermes' }, null, 'default')
+        const socket = Object.assign(new FakeSocket(), { handshake: { auth: { sessionId: session.id } } })
+        const events: SyncEvent[] = []
+        registerSessionHandlers(socket as unknown as CliSocketWithData, {
+            store, resolveSessionAccess: () => ({ ok: true, value: session }), emitAccessError() {},
+            onWebappEvent: event => events.push(event)
+        })
+        const claimId = crypto.randomUUID()
+        const localIds = ['prompt', 'replacement']
+        for (const localId of localIds) store.messages.addMessage(session.id, { text: localId }, localId)
+        store.messages.reconcileHermesDispatch(session.id, localIds, 'dispatching', claimId)
+        store.messages.reconcileHermesDispatch(session.id, ['replacement'], 'queued', claimId)
+        store.messages.reconcileHermesDispatch(session.id, ['replacement'], 'dispatching', crypto.randomUUID())
+        const states = () => store.messages.getLocalMessageStates(session.id, localIds)
+        const atAck: (number | null)[][] = []
+        const ack = mock(() => { atAck.push(states().map(row => row.invokedAt)) })
+        const receipt = { sid: session.id, localIds, claimId }
+        const rejected = mock(() => {})
+        socket.trigger('messages-consumed', { ...receipt, claimId: 'invalid' }, rejected)
+        expect(rejected).toHaveBeenCalledWith({ ok: false })
+        expect(states().map(row => row.invokedAt)).toEqual([null, null])
+        socket.trigger('messages-consumed', receipt, ack)
+        socket.trigger('messages-consumed', receipt, ack)
+        expect(ack).toHaveBeenCalledTimes(2)
+        expect(ack).toHaveBeenCalledWith({ ok: true })
+        expect(atAck[0]).toEqual([expect.any(Number), null])
+        expect(atAck[1]).toEqual(atAck[0])
+        expect(events).toEqual([{ type: 'messages-consumed', sessionId: session.id, localIds: ['prompt'], invokedAt: atAck[0]![0]! }])
+        store.close()
+    })
     it('claims a complete queued Hermes batch only once before delivery', () => {
         const store = new Store(':memory:')
         const session = store.sessions.getOrCreateSession('batch', { flavor: 'hermes' }, null, 'default')

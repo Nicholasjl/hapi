@@ -310,7 +310,9 @@ describe('HermesRemoteLauncher', () => {
         session.setPermissionMode('default')
         const running = new HermesRemoteLauncher(session as unknown as HermesSession).launch()
         try {
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['queued']))
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['queued'], {
+                claimId: session.client.setMessageDeliveryState.mock.calls[0][2]
+            }))
             const backend = backendMockState.instances[0]
             expect(backend.setMode.mock.calls).toEqual([['hermes-new-1', 'default']])
         } finally {
@@ -335,7 +337,7 @@ describe('HermesRemoteLauncher', () => {
                 return true
             })
             session.queue.push('queued', { permissionMode: 'yolo' }, 'queued')
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['queued']), { timeout: 3000 })
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['queued'], { claimId: expect.any(String) }), { timeout: 3000 })
             expect(sentModes).toEqual([['hermes-new-1', 'default']])
             expect(session.client.setMessageDeliveryState.mock.calls.map(call => call.slice(0, 2))).toEqual([
                 [['queued'], 'dispatching'], [['queued'], 'queued'], [['queued'], 'queued'], [['queued'], 'dispatching']
@@ -351,7 +353,7 @@ describe('HermesRemoteLauncher', () => {
         const session = createFakeSession({ permissionMode: 'yolo' })
         const running = new HermesRemoteLauncher(session as unknown as HermesSession).launch()
         session.queue.push('first', { permissionMode: 'yolo' }, 'first')
-        await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['first']))
+        await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['first'], { claimId: expect.any(String) }))
         const backend = backendMockState.instances[0]
         backend.setMode.mockRejectedValueOnce(new Error('mode rejected'))
         session.setPermissionMode('default')
@@ -360,10 +362,10 @@ describe('HermesRemoteLauncher', () => {
             await vi.waitFor(() => expect(backend.setMode).toHaveBeenCalledWith('hermes-new-1', 'default'))
             expect(backend.prompt).toHaveBeenCalledTimes(1)
             expect(session.queue.pendingLocalIds()).toEqual(['second'])
-            expect(session.queue.onBatchConsumed).toHaveBeenCalledTimes(1)
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledTimes(1)
             await vi.waitFor(() => expect(backend.prompt).toHaveBeenCalledTimes(2), { timeout: 3000 })
             expect(backend.setMode).toHaveBeenCalledTimes(3)
-            expect(session.queue.onBatchConsumed).toHaveBeenLastCalledWith(['second'])
+            expect(session.client.emitMessagesConsumed).toHaveBeenLastCalledWith(['second'], { claimId: expect.any(String) })
         } finally {
             await session.kill()
             await running
@@ -382,12 +384,12 @@ describe('HermesRemoteLauncher', () => {
         try {
             await vi.waitFor(() => expect(failed.disconnect).toHaveBeenCalledOnce())
             expect(session.queue.pendingLocalIds()).toEqual(['queued'])
-            expect(session.queue.onBatchConsumed).not.toHaveBeenCalled()
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['queued']), { timeout: 3000 })
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled()
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['queued'], { claimId: expect.any(String) }), { timeout: 3000 })
             const recovered = backendMockState.instances[1]
             expect(recovered.loadSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'hermes-new-1' }), expect.anything())
             expect(recovered.prompt).toHaveBeenCalledOnce()
-            expect(session.queue.onBatchConsumed).toHaveBeenCalledOnce()
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledOnce()
         } finally {
             await session.kill()
             await running
@@ -413,7 +415,7 @@ describe('HermesRemoteLauncher', () => {
             session.queue.push('later', { permissionMode: 'default' }, 'later')
             await session.getRpcHandler(RPC_METHODS.Abort)!()
             expect(replacement.disconnect).toHaveBeenCalledOnce()
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['later']))
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['later'], { claimId: expect.any(String) }))
             expect(session.client.emitMessagesNotDispatched).toHaveBeenCalledWith(['stopped'], 'cancel')
             expect(backendMockState.instances[1].loadSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'hermes-new-1' }), expect.anything())
         } finally {
@@ -439,12 +441,12 @@ describe('HermesRemoteLauncher', () => {
             await vi.waitFor(() => expect(backend.setModel).toHaveBeenCalledOnce())
             expect(onModelRollback).not.toHaveBeenCalled()
             expect(backend.prompt).not.toHaveBeenCalled()
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['retry']), { timeout: 3000 })
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['retry'], { claimId: expect.any(String) }), { timeout: 3000 })
             const recovered = backendMockState.instances[1]
             expect(backend.disconnect).toHaveBeenCalledOnce()
             expect(recovered.setModel).toHaveBeenCalledWith('hermes-new-1', 'new', { flavor: 'hermes' })
             expect(recovered.prompt).toHaveBeenCalledOnce()
-            expect(session.queue.onBatchConsumed).toHaveBeenCalledOnce()
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledOnce()
             expect(session.client.emitSteerIndeterminate).not.toHaveBeenCalled()
         } finally {
             await session.kill()
@@ -468,7 +470,7 @@ describe('HermesRemoteLauncher', () => {
             const document = await upload('file.pdf', 'application/pdf')
             const mode: HermesMode = { permissionMode: 'default', attachments: [image, document] }
             session.queue.pushIsolated('inspect', mode, 'valid')
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['valid']))
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['valid'], { claimId: expect.any(String) }))
             const backend = backendMockState.instances[0]
             expect(backend.prompt.mock.calls[0][1]).toEqual([
                 { type: 'text', text: `@${document.path}\n\ninspect` },
@@ -482,7 +484,7 @@ describe('HermesRemoteLauncher', () => {
             await vi.waitFor(() => expect(session.client.emitMessagesNotDispatched).toHaveBeenCalledWith(['replayed'], 'hold'))
             expect(backend.setModel).not.toHaveBeenCalled()
             expect(backend.prompt).toHaveBeenCalledOnce()
-            expect(session.queue.onBatchConsumed).toHaveBeenCalledOnce()
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledOnce()
         } finally {
             await cleanupUploadDir(sessionId)
             await session.kill()
@@ -511,8 +513,8 @@ describe('HermesRemoteLauncher', () => {
                 type: 'error', message: expect.stringContaining('Edit the queued message')
             })
             session.queue.push('next', { permissionMode: 'default' }, 'next')
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['next']))
-            expect(session.queue.onBatchConsumed).toHaveBeenCalledOnce()
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['next'], { claimId: expect.any(String) }))
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledOnce()
             expect(backend.prompt.mock.calls[0][1]).toEqual([{ type: 'text', text: 'next' }])
             expect(session.queue.cancelByLocalId('image')).toBe(false)
         } finally {
@@ -530,12 +532,15 @@ describe('HermesRemoteLauncher', () => {
         try {
             session.queue.pushIsolated(`/model ${model}`, mode, 'switch')
             session.queue.push('next', mode, 'next')
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['next']))
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['next'], { claimId: expect.any(String) }))
             const backend = backendMockState.instances[0]
             expect(backend.setModel).toHaveBeenCalledOnce()
             expect(backend.prompt).toHaveBeenCalledOnce()
             expect(backend.prompt.mock.calls[0][1]).toEqual([{ type: 'text', text: 'next' }])
-            expect(session.client.emitMessagesConsumed.mock.calls).toEqual([[['switch']], [['next']]])
+            expect(session.client.emitMessagesConsumed.mock.calls).toEqual([
+                [['switch'], { claimId: session.client.setMessageDeliveryState.mock.calls[0][2] }],
+                [['next'], { claimId: session.client.setMessageDeliveryState.mock.calls[1][2] }]
+            ])
             expect(session.onThinkingChange).toHaveBeenNthCalledWith(1, true)
             expect(onConfigDiscovered).toHaveBeenLastCalledWith(model, 3)
             await expect(session.getRpcHandler(RPC_METHODS.ListHermesModels)!()).resolves.toMatchObject({ currentModelId: model })
@@ -559,7 +564,9 @@ describe('HermesRemoteLauncher', () => {
             })
             session.queue.pushIsolated('/model new', { permissionMode: 'default' }, 'switch')
             await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledOnce(), { timeout: 3000 })
-            expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['switch'], { clearQueuedThinkingGrace: true })
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['switch'], {
+                claimId: session.client.setMessageDeliveryState.mock.calls[2][2], clearQueuedThinkingGrace: true
+            })
             expect(session.onThinkingChange).toHaveBeenCalledWith(false)
             expect(session.client.emitMessagesConsumed).toHaveBeenCalledBefore(session.onThinkingChange)
             expect(session.queue.hasQueuedOrInFlight('switch')).toBe(false)
@@ -583,7 +590,7 @@ describe('HermesRemoteLauncher', () => {
             backend.setModel.mockRejectedValueOnce(new Error('unknown model'))
             const mode: HermesMode = { permissionMode: 'default', model: 'web', modelRevision: 1 }
             session.queue.pushIsolated('/model invalid', mode, 'switch')
-            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['switch'], { clearQueuedThinkingGrace: true }))
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['switch'], { claimId: expect.any(String), clearQueuedThinkingGrace: true }))
             expect(onModelRollback).not.toHaveBeenCalled()
             session.queue.push('next', mode, 'next')
             await vi.waitFor(() => expect(backend.prompt).toHaveBeenCalledOnce())
@@ -608,7 +615,7 @@ describe('HermesRemoteLauncher', () => {
             expect(backend.setModel).not.toHaveBeenCalled()
             claim.resolve({ ok: true })
             await vi.waitFor(() => expect(session.client.emitSteerIndeterminate).toHaveBeenCalledWith(['switch']))
-            expect(session.queue.onBatchConsumed).not.toHaveBeenCalled()
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled()
             expect(session.queue.pendingLocalIds()).toEqual([])
         } finally {
             claim.resolve(null)
@@ -631,12 +638,12 @@ describe('HermesRemoteLauncher', () => {
             const stopping = session.getRpcHandler(RPC_METHODS.Abort)!()
             if (result === 'confirmed') {
                 switching.resolve()
-                await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['switch'], { clearQueuedThinkingGrace: true }))
+                await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['switch'], { claimId: expect.any(String), clearQueuedThinkingGrace: true }))
                 expect(onConfigDiscovered).toHaveBeenLastCalledWith('new', 1)
             } else {
                 switching.reject(Object.assign(new Error('timed out'), { [ACP_INDETERMINATE_SYMBOL]: true }))
                 await vi.waitFor(() => expect(session.client.emitSteerIndeterminate).toHaveBeenCalledWith(['switch']))
-                expect(session.queue.onBatchConsumed).not.toHaveBeenCalled()
+                expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled()
             }
             await stopping
             expect(session.client.emitMessagesNotDispatched).not.toHaveBeenCalled()
@@ -666,7 +673,7 @@ describe('HermesRemoteLauncher', () => {
             expect(backend.prompt.mock.calls.map(call => call[1])).toEqual([[{ type: 'text', text: 'later' }]])
             expect(session.client.emitMessagesNotDispatched).toHaveBeenCalledWith(['stopped'], 'cancel')
             expect(session.client.emitSteerIndeterminate).not.toHaveBeenCalled()
-            expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['later'])
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['later'], { claimId: expect.any(String) })
         } finally {
             switching.resolve()
             await session.kill()
@@ -700,10 +707,10 @@ describe('HermesRemoteLauncher', () => {
                 ['stopped'], 'cancel', session.client.setMessageDeliveryState.mock.calls[0][2]
             )
             expect(session.client.emitSteerIndeterminate).not.toHaveBeenCalled()
-            expect(session.queue.onBatchConsumed).not.toHaveBeenCalled()
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled()
             dispatch.resolve()
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['later']))
-            expect(session.queue.onBatchConsumed).toHaveBeenCalledOnce()
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['later'], { claimId: expect.any(String) }))
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledOnce()
             expect(session.queue.cancelByLocalId('stopped')).toBe(false)
             expect(backend.refreshSessionInfo).not.toHaveBeenCalled()
             response.resolve({ stopReason: 'end_turn' })
@@ -733,7 +740,7 @@ describe('HermesRemoteLauncher', () => {
         })
         try {
             session.queue.push('hang', { permissionMode: 'default' }, 'busy')
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledOnce())
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledOnce())
             await terminal.onExit()
             expect(backend.disconnect).toHaveBeenCalledOnce()
             expect(await running).toBe('exit')
@@ -766,7 +773,7 @@ describe('HermesRemoteLauncher', () => {
             if (responds) release.resolve({ ok: true })
             await closing
             await running
-            expect(session.queue.onBatchConsumed).not.toHaveBeenCalled()
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled()
             expect(session.client.emitSteerIndeterminate).not.toHaveBeenCalled()
             expect(session.client.emitMessagesNotDispatched).not.toHaveBeenCalled()
         } finally {
@@ -789,7 +796,7 @@ describe('HermesRemoteLauncher', () => {
             await vi.waitFor(() => expect(session.client.setMessageDeliveryState).toHaveBeenCalledWith(['writing'], 'dispatching', expect.any(String)))
             expect(backend.prompt).not.toHaveBeenCalled()
             acknowledgement.resolve(null)
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['writing']), { timeout: 3000 })
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['writing'], { claimId: expect.any(String) }), { timeout: 3000 })
             expect(backend.prompt).toHaveBeenCalledOnce()
             const calls = session.client.setMessageDeliveryState.mock.calls
             expect(calls).toHaveLength(2)
@@ -811,10 +818,10 @@ describe('HermesRemoteLauncher', () => {
         session.queue.push('fresh', { permissionMode: 'default' }, 'next')
         const running = new HermesRemoteLauncher(session as unknown as HermesSession).launch()
         try {
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['next']), { timeout: 3000 })
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['next'], { claimId: expect.any(String) }), { timeout: 3000 })
             const backend = backendMockState.instances[0]
             expect(backend.prompt.mock.calls.map(call => call[1])).toEqual([[{ type: 'text', text: 'fresh' }]])
-            expect(session.queue.onBatchConsumed).toHaveBeenCalledOnce()
+            expect(session.client.emitMessagesConsumed).toHaveBeenCalledOnce()
             expect(session.client.emitSteerIndeterminate).not.toHaveBeenCalled()
         } finally {
             await session.kill()
@@ -839,7 +846,7 @@ describe('HermesRemoteLauncher', () => {
             session.queue.push('later', { permissionMode: 'default' }, 'later')
             await session.getRpcHandler(RPC_METHODS.Abort)!()
             expect(backend.disconnect).toHaveBeenCalledOnce()
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['later']))
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['later'], { claimId: expect.any(String) }))
             expect(session.client.emitMessagesNotDispatched).toHaveBeenCalledWith(['stopped'], 'cancel')
             expect(backendMockState.instances[1].loadSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'hermes-new-1' }), expect.anything())
         } finally {
@@ -866,7 +873,7 @@ describe('HermesRemoteLauncher', () => {
             writing.reject(new Error('write outcome unknown'))
             await vi.waitFor(() => expect(session.client.emitSteerIndeterminate).toHaveBeenCalledWith(['writing']))
             expect(session.client.emitMessagesNotDispatched).not.toHaveBeenCalled()
-            expect(session.queue.onBatchConsumed).not.toHaveBeenCalled()
+            expect(session.client.emitMessagesConsumed).not.toHaveBeenCalled()
         } finally {
             writing.resolve(false)
             await session.kill()
@@ -968,7 +975,7 @@ describe('HermesRemoteLauncher', () => {
             : Object.assign(new Error('timed out'), { [ACP_INDETERMINATE_SYMBOL]: true }))
         try {
             session.queue.push('first', { permissionMode }, 'first')
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledOnce())
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledOnce())
             let applied: unknown
             if (change === 'permission abort') {
                 backend.emitPermissionRequest({
@@ -990,7 +997,7 @@ describe('HermesRemoteLauncher', () => {
                 expect(backend.cancelPrompt).toHaveBeenCalledOnce()
             }
             expect(session.getPermissionMode()).toBe('default')
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['later']))
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['later'], { claimId: expect.any(String) }))
             expect(backendMockState.instances[1].setMode).toHaveBeenCalledWith('hermes-new-1', 'default')
             expect(backendMockState.instances[1].prompt).toHaveBeenCalledOnce()
         } finally {
@@ -1011,7 +1018,7 @@ describe('HermesRemoteLauncher', () => {
             backend.sendExtensionRequest.mockRejectedValueOnce(new Error('mode rejected'))
             backend.waitForResponseComplete.mockImplementationOnce(async () => { await answer.promise })
             session.queue.push('edit', { permissionMode: 'acceptEdits' }, 'edit')
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledOnce())
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledOnce())
             const applied = launcher.applyPermissionMode('default')
             await vi.waitFor(() => expect(backend.cancelPrompt).toHaveBeenCalledOnce())
             expect(session.getPermissionMode()).toBe('acceptEdits')
@@ -1019,7 +1026,7 @@ describe('HermesRemoteLauncher', () => {
             await applied
             expect(session.getPermissionMode()).toBe('default')
             session.queue.push('next', { permissionMode: 'default' }, 'next')
-            await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['next']))
+            await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['next'], { claimId: expect.any(String) }))
             expect(backend.setMode).toHaveBeenLastCalledWith('hermes-new-1', 'default')
         } finally {
             answer.resolve(true)
@@ -1038,7 +1045,7 @@ describe('HermesRemoteLauncher', () => {
 
         const answer = holdPrompt(backend)
         session.queue.push('run', { permissionMode: 'default' }, 'run')
-        await vi.waitFor(() => expect(session.queue.onBatchConsumed).toHaveBeenCalledWith(['run']))
+        await vi.waitFor(() => expect(session.client.emitMessagesConsumed).toHaveBeenCalledWith(['run'], { claimId: expect.any(String) }))
         const upgrade = Promise.withResolvers<void>()
         const restriction = Promise.withResolvers<void>()
         const request: PermissionRequest = {

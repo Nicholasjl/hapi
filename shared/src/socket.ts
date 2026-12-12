@@ -286,7 +286,10 @@ export interface ClientToServerEvents {
         processStartMarker?: string
         time: number
     }) => void
-    'messages-consumed': (data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean }) => void
+    'messages-consumed': (
+        data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean; claimId?: string },
+        ack?: (response: { ok: boolean }) => void
+    ) => void
     'messages-indeterminate': (data: { sid: string; localIds: string[] }) => void
     'messages-not-dispatched': (data: { sid: string; localIds: string[]; action: 'cancel' | 'hold'; claimId?: string }) => void
     /** Native shared-engine queue projection. null = positively acknowledged removal. */

@@ -517,6 +517,11 @@ export class HermesRemoteLauncher extends RemoteLauncherBase {
             let settled = false
             const localIds = batch.items.flatMap(item => item.localId ? [item.localId] : [])
             const claimId = randomUUID()
+            const consume = (idle = false) => {
+                settled = true
+                session.queue.releaseBatch(batch)
+                session.client.emitMessagesConsumed(localIds, { claimId, ...(idle ? { clearQueuedThinkingGrace: true } : {}) })
+            }
             const persistDelivery = async (state: 'queued' | 'dispatching') => {
                 let backoff = 500
                 do {
@@ -613,14 +618,11 @@ export class HermesRemoteLauncher extends RemoteLauncherBase {
                         this.opts.onConfigDiscovered?.(commandModel, commandModelRevision)
                         session.sendSessionEvent({ type: 'message', message: `Hermes model switched to ${commandModel}.` })
                     }
-                    settled = true
-                    if (session.queue.size() === 0 && !this.shouldExit) {
-                        session.queue.releaseBatch(batch)
-                        session.client.emitMessagesConsumed(localIds, { clearQueuedThinkingGrace: true })
+                    const idle = session.queue.size() === 0 && !this.shouldExit
+                    consume(idle)
+                    if (idle) {
                         session.onThinkingChange(false)
                         sendReady()
-                    } else {
-                        session.queue.commitBatch(batch)
                     }
                     continue
                 }
@@ -662,8 +664,7 @@ export class HermesRemoteLauncher extends RemoteLauncherBase {
                         },
                         timing: {
                             onSent: () => {
-                                settled = true
-                                session.queue.commitBatch(batch)
+                                consume()
                                 messageBuffer.addMessage(batch.message, 'user')
                             }
                         }

@@ -170,7 +170,7 @@ export class Store {
 
     /**
      * Atomically records a CLI prompt-consumption acknowledgement and returns
-     * the persisted session activity timestamp. A duplicate or sibling-stamped
+     * the persisted activity timestamp and matching IDs. A duplicate or sibling-stamped
      * acknowledgement leaves the session untouched while returning its existing
      * timestamp for replay-safe in-memory cache synchronization.
      */
@@ -178,10 +178,12 @@ export class Store {
         sessionId: string,
         localIds: string[],
         invokedAt: number,
-        namespace: string
-    ): number {
+        namespace: string,
+        claimId?: string
+    ): { sessionUpdatedAt: number; localIds: string[] } {
         return this.db.transaction(() => {
-            const changes = this.messages.markMessagesInvoked(sessionId, localIds, invokedAt)
+            const consumed = claimId === undefined ? localIds : this.messages.matchingHermesDispatch(sessionId, localIds, claimId)
+            const changes = this.messages.markMessagesInvoked(sessionId, consumed, invokedAt)
             if (changes > 0) {
                 this.sessions.touchSessionUpdatedAt(sessionId, invokedAt, namespace)
             }
@@ -194,7 +196,7 @@ export class Store {
                 throw new Error('session activity was not persisted after messages-consumed transition')
             }
 
-            return session.updatedAt
+            return { sessionUpdatedAt: session.updatedAt, localIds: consumed }
         })()
     }
 

@@ -299,6 +299,16 @@ export class MessageStore {
         })()
     }
 
+    matchingHermesDispatch(sessionId: string, localIds: string[], claimId: string): string[] {
+        const rows = prepareCached(this.db, `
+            SELECT local_id FROM messages
+            WHERE session_id = ? AND local_id IN (${localIds.map(() => '?').join(', ')})
+              AND invoked_at IS NULL AND delivery_state IN (?, ?)
+            ORDER BY seq
+        `).all(sessionId, ...localIds, `dispatching:${claimId}`, `indeterminate:${claimId}`) as Array<{ local_id: string }>
+        return rows.map(row => row.local_id)
+    }
+
     holdQueuedMessage(sessionId: string, messageId: string): void {
         prepareCached(this.db, `
             UPDATE messages SET delivery_state = 'held'

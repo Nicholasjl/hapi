@@ -490,35 +490,39 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         onSessionReady?.(data)
     })
 
-    socket.on('messages-consumed', (data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean }) => {
+    socket.on('messages-consumed', (data, ack) => {
+        const reply = typeof ack === 'function' ? ack : () => {}
         if (!data || typeof data.sid !== 'string' || !Array.isArray(data.localIds)) {
-            return
+            return reply({ ok: false })
         }
-        const localIds = data.localIds.filter((id): id is string => typeof id === 'string')
-        if (localIds.length === 0) {
-            return
-        }
-        const sessionAccess = resolveSessionAccess(data.sid)
+        const localIds = data.localIds.filter(id => typeof id === 'string')
+        if (!localIds.length) return reply({ ok: false })
+        const sessionAccess = resolveSessionAccess(data.sid, { fresh: data.claimId !== undefined })
         if (!sessionAccess.ok) {
             emitAccessError('session', data.sid, sessionAccess.reason)
-            return
+            return reply({ ok: false })
+        }
+        if (data.claimId !== undefined && (
+            (sessionAccess.value.metadata as Metadata | null)?.flavor !== 'hermes'
+            || socket.handshake.auth.sessionId !== data.sid || !z.string().uuid().safeParse(data.claimId).success
+        )) {
+            return reply({ ok: false })
         }
         const invokedAt = Date.now()
-        let sessionUpdatedAt: number
+        let consumed
         try {
-            sessionUpdatedAt = store.recordMessagesConsumed(
-                data.sid,
-                localIds,
-                invokedAt,
-                sessionAccess.value.namespace
+            consumed = store.recordMessagesConsumed(
+                data.sid, localIds, invokedAt, sessionAccess.value.namespace, data.claimId
             )
         } catch (err) {
             console.error('recordMessagesConsumed failed', err)
             return
         }
+        reply({ ok: true })
+        if (!consumed.localIds.length) return
 
         try {
-            onSessionActivity?.(data.sid, sessionUpdatedAt)
+            onSessionActivity?.(data.sid, consumed.sessionUpdatedAt)
         } catch (err) {
             console.error('onSessionActivity failed', err)
         }
@@ -535,7 +539,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         // batch contract, so preserve its original timestamp even when IDs are
         // heterogeneous, replayed, or unknown. `steered` is a live-only signal
         // (never persisted) that marks mid-turn delivery for the web badge.
-        onWebappEvent?.({ type: 'messages-consumed', sessionId: data.sid, localIds, invokedAt, ...(data.steered === true ? { steered: true } : {}) })
+        onWebappEvent?.({ type: 'messages-consumed', sessionId: data.sid, localIds: consumed.localIds, invokedAt, ...(data.steered === true ? { steered: true } : {}) })
     })
 
     socket.on('messages-not-dispatched', data => {
