@@ -183,7 +183,7 @@ class FakeAgyBackend {
         onUpdate: (message: AgentMessage) => void,
         options?: {
             shouldSend?: () => boolean
-            timing?: { onSent?: () => void; onAnswered?: () => void }
+            timing?: { onSent?: () => void; onAnswered?: () => void; onRejected?: (error: unknown) => void }
         }
     ): Promise<boolean> {
         const timing = options?.timing;
@@ -205,6 +205,9 @@ class FakeAgyBackend {
                 onUpdate({ type: 'text', text: 'answer' });
                 onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
             }
+        } catch (error) {
+            timing?.onRejected?.(error);
+            throw error;
         } finally {
             this.promptInFlight = false;
             timing?.onAnswered?.();
@@ -3269,6 +3272,7 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
                 nativeName: 'call_mcp_tool', nativeArgs: args
             });
             emitUpdate({ type: 'tool_call', id: 'direct', name: 'mcp__hapi__inspect_peer', input: {}, status: 'in_progress' });
+            emitUpdate({ type: 'tool_call', id: 'waiting', name: 'mcp__hapi__spawn_peer', input: {}, status: 'pending' });
             emitUpdate({ type: 'tool_call', id: 'finishing', name: 'mcp__hapi__link_pr', input: {}, status: 'in_progress' });
             const { ping, pending, answer } = bridgeApprovals(client);
             const wakeup = ping('wake');
@@ -3281,7 +3285,7 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
                 .filter((message) => message.type === 'tool-call-result' && message.callId === id);
             expect(results(approvalId)).toMatchObject([{ output: { approval: 'abort' } }]);
             expect(results('finishing')).toMatchObject([{ is_error: false, output: 'linked' }]);
-            for (const id of ['wrapped', 'direct']) {
+            for (const id of ['wrapped', 'direct', 'waiting']) {
                 expect(results(id)).toMatchObject([{ is_error: true, output: expect.stringContaining('Antigravity stopped') }]);
             }
         } finally {

@@ -4859,6 +4859,40 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
         const bgCall = (id: string, cmd: string) => ({ sessionUpdate: 'tool_call', toolCallId: id, name: 'run_command', title: cmd, status: 'in_progress', rawInput: { CommandLine: cmd } });
         const stoppedResult = { is_error: true, output: { stderr: expect.stringContaining('Antigravity stopped') } };
 
+        it('restores wakeup permissions before draining a rejected ACP prompt', async () => {
+            const acp = 'conv-rejected-drain';
+            const live = startLive(acp, (prompt) => {
+                if (prompt === 1) {
+                    turnRows(acp);
+                    return;
+                }
+                throw Object.assign(new Error('Prompt rejected'), { code: -32603 });
+            });
+            let release!: () => void;
+            const gate = new Promise<void>((resolve) => { release = resolve; });
+            try {
+                live.queue.push('first', { permissionMode: 'request-review' }, 'first');
+                await live.ready();
+                const backend = live.backend as unknown as { drainLateBuffers: () => Promise<void> };
+                const draining = vi.spyOn(backend, 'drainLateBuffers').mockImplementationOnce(() => gate);
+                live.queue.push('rejected', { permissionMode: 'always-proceed' }, 'second');
+                await vi.waitFor(() => expect(draining).toHaveBeenCalledOnce());
+                expect(live.backend.isPromptRequestInFlight()).toBe(false);
+                const authorize = vi.mocked(buildHapiMcpBridge).mock.calls.at(-1)![1]!.authorizeToolCall!;
+                const controller = new AbortController();
+                const call = authorize('ping_peer', { message: 'old wakeup' }, { signal: controller.signal });
+                const state = live.client.updateAgentState.mock.calls.reduce<{ requests?: Record<string, unknown> }>(
+                    (previous, [update]) => update(previous), {}
+                );
+                controller.abort();
+                expect(Object.keys(state.requests ?? {})).toEqual([expect.stringMatching(/^hapi-mcp-/)]);
+                await expect(call).resolves.toMatchObject({ approved: false });
+            } finally {
+                release();
+                await live.finish();
+            }
+        });
+
         it('renders a wakeup from the transcript while no prompt has installed a message handler yet (resumed session)', async () => {
             const acp = 'conv-live-resumed';
             turnRows(acp);
@@ -4969,10 +5003,14 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
                 await live.ready();
                 live.client.sendSessionEvent.mockClear();
                 live.client.keepAlive.mockClear();
-                const disconnect = live.backend.disconnect.bind(live.backend);
-                const retiring = vi.spyOn(live.backend, 'disconnect').mockImplementation(async (options) => {
+                const { transport } = live.backend as unknown as { transport: { close: () => Promise<boolean> } };
+                const retiring = vi.spyOn(transport, 'close').mockImplementationOnce(async () => {
                     await gate;
-                    return disconnect(options);
+                    live.notify(bgCall('late-start', 'sleep 3'));
+                    live.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'finishing', status: 'completed', rawOutput: { output: 'done', exit_code: 0 } });
+                    live.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'finishing', status: 'failed', rawOutput: { output: 'duplicate' } });
+                    live.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'unseen', status: 'completed', rawOutput: { output: 'unseen' } });
+                    return true;
                 });
                 const results = () => live.client.sendAgentMessage.mock.calls
                     .map(([message]) => message as { type?: string; callId?: string })
@@ -4984,9 +5022,9 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
                 await live.client.rpcHandlerManager.handlers.get(RPC_METHODS.Abort)!();
                 await vi.waitFor(() => expect(retiring).toHaveBeenCalled());
                 expect(results()).toHaveLength(0);
-                live.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'finishing', status: 'completed', rawOutput: { output: 'done', exit_code: 0 } });
                 release();
                 await live.ready();
+                expect(live.client.sendAgentMessage.mock.calls.some(([message]) => message.callId?.startsWith('late-start#'))).toBe(false);
                 expect(results()).toMatchObject([
                     { callId: expect.stringMatching(/^finishing#/), is_error: false, output: { stdout: 'done' } },
                     { callId: expect.stringMatching(/^running#/), ...stoppedResult }

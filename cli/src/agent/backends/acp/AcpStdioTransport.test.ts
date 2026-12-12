@@ -1,3 +1,4 @@
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 const guard = vi.hoisted(() => ({
@@ -165,6 +166,25 @@ describe('AcpStdioTransport agent CLI guard', () => {
         }
         expect(guard.unregister).toHaveBeenCalledTimes(1);
         expect(guard.unregister).toHaveBeenCalledWith({ childPid: 424242 });
+    });
+
+    test('drains final stdout notifications after confirmed exit when closing with pending tools', async () => {
+        vi.mocked(killProcessByChildProcess).mockResolvedValueOnce(true);
+        const transport = await AcpStdioTransport.create({ command: 'agy' });
+        const stdout = new PassThrough();
+        stdout.setEncoding('utf8');
+        for (const handler of spawnState.stdoutDataHandlers) stdout.on('data', handler);
+        (transport as unknown as { process: { stdout: PassThrough } }).process.stdout = stdout;
+        const events: string[] = [];
+        transport.onNotification((method) => { events.push(method); });
+        const closing = transport.close({ drainStdout: true }).then((confirmed) => {
+            events.push('closed');
+            return confirmed;
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        stdout.end(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: {} }) + '\n');
+        await expect(closing).resolves.toBe(true);
+        expect(events).toEqual(['session/update', 'closed']);
     });
 
     test('requires exit confirmation for a missing PID without a launch error', async () => {

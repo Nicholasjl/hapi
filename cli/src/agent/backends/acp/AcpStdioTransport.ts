@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
+import { finished } from 'node:stream/promises';
 import {
     acquireAgentCliSpawnLease,
     releaseAgentCliSpawnLeaseFromAcpRegisterSync
@@ -426,9 +427,16 @@ export class AcpStdioTransport {
     }
 
     /** Ends the agent process; resolves true once its whole process tree is confirmed gone. */
-    async close(): Promise<boolean> {
+    async close(options?: { drainStdout?: boolean }): Promise<boolean> {
         this.process.stdin.end();
         const treeGone = this.failedToSpawn || await killProcessByChildProcess(this.process);
+        if (treeGone && !this.failedToSpawn && options?.drainStdout && !this.process.stdout.readableEnded) {
+            try {
+                await finished(this.process.stdout, { writable: false, cleanup: true, signal: AbortSignal.timeout(1_000) });
+            } catch (error) {
+                logger.debug('[ACP] Failed to drain final tool results', error);
+            }
+        }
         this.releaseAgentCliGuard();
         this.markClosed(new Error('ACP transport closed'));
         return treeGone;

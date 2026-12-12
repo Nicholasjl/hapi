@@ -1570,7 +1570,16 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         if (!backend) return;
         let disconnect = this.backendDisconnects.get(backend);
         if (!disconnect) {
-            disconnect = Promise.resolve(backend.disconnect({ waitForTransport: true, requireProcessExit: true }));
+            const getPendingToolResults = () => [
+                ...this.openExecutionCards.keys(),
+                ...this.backgroundCommands.map((entry) => entry.callId),
+                ...this.syntheticCallAliases.keys()
+            ];
+            disconnect = Promise.resolve(backend.disconnect({
+                waitForTransport: true,
+                requireProcessExit: true,
+                ...(backend.hasMessageHandler?.() ? { getPendingToolResults } : {})
+            }));
             this.backendDisconnects.set(backend, disconnect);
         }
         await disconnect;
@@ -1891,6 +1900,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                                 turn.acknowledge();
                             }
                         },
+                        onRejected: (error) => {
+                            if (userDispatch && this.lastUserDispatch === userDispatch && !isAcpIndeterminateError(error)
+                                && error instanceof Error && 'code' in error && typeof error.code === 'number') {
+                                this.recordUserDispatch(previousDispatch);
+                            }
+                        },
                         onAnswered: () => {
                             turn.answeredAt = Date.now();
                             turn.answerMain();
@@ -1914,9 +1929,6 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 if (isAcpIndeterminateError(error)) {
                     turn.deliveryIndeterminate = true;
                     this.backendLost = true;
-                } else if (userDispatch && this.lastUserDispatch === userDispatch
-                    && error instanceof Error && 'code' in error && typeof error.code === 'number') {
-                    this.recordUserDispatch(previousDispatch);
                 }
                 if (!turn.aborted) {
                     this.reportTurnError(`Antigravity prompt failed: ${errorMessage(error)}`);
@@ -2778,18 +2790,16 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 this.messageBuffer.addMessage(message.text, 'assistant');
                 break;
             case 'tool_call':
-                if (message.status === 'in_progress') {
-                    if (message.nativeName === 'run_command') {
+                if (message.status === 'pending' || message.status === 'in_progress') {
+                    if (message.nativeName === 'run_command' && message.status === 'in_progress') {
                         this.openExecutionCards.set(message.id, 'command');
                     } else if (message.nativeName?.startsWith(DIRECT_HAPI_MCP_PREFIX)
                         || (converted?.type === 'tool-call' && converted.name.startsWith(DIRECT_HAPI_MCP_PREFIX))) {
                         this.openExecutionCards.set(message.id, 'mcp');
                     }
+                    this.messageBuffer.addMessage(`Tool: ${message.title ?? message.name}`, 'tool');
                 } else if (message.status === 'completed' || message.status === 'failed') {
                     this.openExecutionCards.delete(message.id);
-                }
-                if (message.status === 'pending' || message.status === 'in_progress') {
-                    this.messageBuffer.addMessage(`Tool: ${message.title ?? message.name}`, 'tool');
                 }
                 break;
             case 'error':
