@@ -271,6 +271,10 @@ class AgyAcpRetirementError extends Error {}
 /** agy reports a signed-in account after a failed start, so one fresh start is due. */
 class AgyAcpSignedInAfterStartError extends Error {}
 
+function isExplicitPromptRejection(error: unknown): boolean {
+    return !isAcpIndeterminateError(error) && error instanceof Error && 'code' in error && typeof error.code === 'number';
+}
+
 /** Hashes turn settings used for steer compatibility, ignoring per-message attachments. */
 function agyTurnConfigKey(mode: AgyMode): string {
     return hashObject({
@@ -1876,6 +1880,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 return;
             }
             session.client.updateAgentState((state) => ({ ...state, steeringActive: true }));
+            let promptRejected = false;
             try {
                 const sent = await backend.prompt(acpSessionId, prompt, (update) => this.handleTurnUpdate(turn, update), {
                     ...(live ? { beforeHandlerSwap: () => turn.aborted || this.discardingStoppedStarts
@@ -1901,8 +1906,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                             }
                         },
                         onRejected: (error) => {
-                            if (userDispatch && this.lastUserDispatch === userDispatch && !isAcpIndeterminateError(error)
-                                && error instanceof Error && 'code' in error && typeof error.code === 'number') {
+                            if (!userDispatch || !isExplicitPromptRejection(error)) return;
+                            promptRejected = true;
+                            if (this.lastUserDispatch === userDispatch) {
                                 this.recordUserDispatch(previousDispatch);
                             }
                         },
@@ -1933,7 +1939,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 if (!turn.aborted) {
                     this.reportTurnError(`Antigravity prompt failed: ${errorMessage(error)}`);
                 }
-                if (!turn.sawActivity && turn.steersTaken === 0) restoreIfUserTurn();
+                if (promptRejected || (!turn.sawActivity && turn.steersTaken === 0)) restoreIfUserTurn();
                 else turn.acknowledge();
             }
             // A steer makes agy answer the request it interrupts right away
@@ -2242,6 +2248,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 acpSessionId,
                 steerPrompt,
                 {
+                    onRejected: (error) => {
+                        if (isExplicitPromptRejection(error)) void restoreQueued();
+                    },
                     onUsage: (usage) => {
                         // Answered after its turn ended: the turn's summary is already
                         // out, and a second one would read as another turn.
@@ -2300,7 +2309,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             return { steered: false, error: 'Failed to steer into the active turn' };
         }
 
-        if (turn.internalWakeup && this.turn === turn && this.backend === backend && !turn.aborted && !this.backendLost && !this.shouldExit) {
+        if (steerCounted && turn.internalWakeup && this.turn === turn && this.backend === backend && !turn.aborted && !this.backendLost && !this.shouldExit) {
             const scope = turn.steerDispatch ??= { previous: this.lastUserDispatch, current: steerDispatch, count: 0 };
             if (scope.count++ === 0) this.recordUserDispatch(scope.current);
             retractDispatch = () => {

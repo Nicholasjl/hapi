@@ -4850,7 +4850,7 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
             const ready = () => vi.waitFor(() => expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }));
             const bgEntries = () => (launcher as unknown as { backgroundCommands: Array<{ callId: string; taskId?: string; synthetic?: boolean }> }).backgroundCommands;
             const finish = async () => { queue.close(); await run; Object.assign(ctor, saved); };
-            return { notify, append, texts, ready, bgEntries, finish, queue, client, requests, get backend() { return backend; } };
+            return { notify, append, texts, ready, bgEntries, finish, session, queue, client, requests, get backend() { return backend; } };
         }
         const turnRows = (acp: string) => writeTranscript(tempBrainDir, acp, [
             { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'start' },
@@ -4859,36 +4859,88 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
         const bgCall = (id: string, cmd: string) => ({ sessionUpdate: 'tool_call', toolCallId: id, name: 'run_command', title: cmd, status: 'in_progress', rawInput: { CommandLine: cmd } });
         const stoppedResult = { is_error: true, output: { stderr: expect.stringContaining('Antigravity stopped') } };
 
-        it('restores wakeup permissions before draining a rejected ACP prompt', async () => {
+        async function checkWakeupApproval(live: ReturnType<typeof startLive>, expected: 'review' | 'auto') {
+            const authorize = vi.mocked(buildHapiMcpBridge).mock.calls.at(-1)![1]!.authorizeToolCall!;
+            const controller = new AbortController();
+            const call = authorize('ping_peer', { message: 'old wakeup' }, { signal: controller.signal });
+            const state = live.client.updateAgentState.mock.calls.reduce<{ requests?: Record<string, unknown> }>(
+                (previous, [update]) => update(previous), {}
+            );
+            controller.abort();
+            expect(Object.keys(state.requests ?? {})).toEqual(expected === 'review' ? [expect.stringMatching(/^hapi-mcp-/)] : []);
+            await expect(call).resolves.toMatchObject({ approved: expected === 'auto' });
+        }
+
+        it('restores wakeup permissions before draining a rejected ACP prompt and returns the draft despite wakeup output', async () => {
             const acp = 'conv-rejected-drain';
+            const gate = Promise.withResolvers<void>();
             const live = startLive(acp, (prompt) => {
-                if (prompt === 1) {
-                    turnRows(acp);
-                    return;
-                }
+                if (prompt === 1) { turnRows(acp); return; }
                 throw Object.assign(new Error('Prompt rejected'), { code: -32603 });
             });
-            let release!: () => void;
-            const gate = new Promise<void>((resolve) => { release = resolve; });
             try {
                 live.queue.push('first', { permissionMode: 'request-review' }, 'first');
                 await live.ready();
+                live.client.sendSessionEvent.mockClear();
                 const backend = live.backend as unknown as { drainLateBuffers: () => Promise<void> };
-                const draining = vi.spyOn(backend, 'drainLateBuffers').mockImplementationOnce(() => gate);
+                const draining = vi.spyOn(backend, 'drainLateBuffers').mockImplementationOnce(() => gate.promise);
                 live.queue.push('rejected', { permissionMode: 'always-proceed' }, 'second');
                 await vi.waitFor(() => expect(draining).toHaveBeenCalledOnce());
                 expect(live.backend.isPromptRequestInFlight()).toBe(false);
-                const authorize = vi.mocked(buildHapiMcpBridge).mock.calls.at(-1)![1]!.authorizeToolCall!;
-                const controller = new AbortController();
-                const call = authorize('ping_peer', { message: 'old wakeup' }, { signal: controller.signal });
-                const state = live.client.updateAgentState.mock.calls.reduce<{ requests?: Record<string, unknown> }>(
-                    (previous, [update]) => update(previous), {}
-                );
-                controller.abort();
-                expect(Object.keys(state.requests ?? {})).toEqual([expect.stringMatching(/^hapi-mcp-/)]);
-                await expect(call).resolves.toMatchObject({ approved: false });
+                live.notify(bgCall('old-wakeup', 'sleep 1'));
+                await vi.waitFor(() => expect(live.client.sendAgentMessage.mock.calls.some(([message]) =>
+                    message.callId?.startsWith('old-wakeup#'))).toBe(true));
+                await checkWakeupApproval(live, 'review');
+                gate.resolve();
+                await live.ready();
+                expect(live.client.sendSessionEvent.mock.calls.filter(([event]) => event.type === 'abort-restore'))
+                    .toEqual([[{ type: 'abort-restore', text: 'rejected' }]]);
             } finally {
-                release();
+                gate.resolve();
+                await live.finish();
+            }
+        });
+
+        it('restores wakeup permissions before draining the last rejected ACP steer while preserving another active steer', async () => {
+            const acp = 'conv-rejected-steers';
+            const gate = Promise.withResolvers<void>();
+            const first = Promise.withResolvers<void>();
+            const second = Promise.withResolvers<void>();
+            const live = startLive(acp, (prompt) => {
+                if (prompt === 1) { turnRows(acp); return; }
+                return gate.promise;
+            }, { reactiveToolParkMs: 40 });
+            try {
+                live.session.setPermissionMode('request-review');
+                live.queue.push('first', { permissionMode: 'request-review' }, 'initial');
+                await live.ready();
+                live.session.setPermissionMode('always-proceed');
+                live.append(wakeup(2, 'timer', [{
+                    step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+                    tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 9"' } }]
+                }], false));
+                await vi.waitFor(() => expect(live.requests.filter((method) => method === 'session/prompt')).toHaveLength(2));
+                const backend = live.backend as unknown as {
+                    drainLateBuffers: () => Promise<void>;
+                    transport: { sendRequestWithDispatch: () => { dispatched: Promise<void>; completed: Promise<unknown> } };
+                };
+                const draining = vi.spyOn(backend, 'drainLateBuffers').mockImplementation(() => gate.promise);
+                const steer = live.client.rpcHandlerManager.handlers.get(RPC_METHODS.SteerQueuedMessage)!;
+                for (const [localId, reply] of [['one', first], ['two', second]] as const) {
+                    backend.transport.sendRequestWithDispatch = () => ({ dispatched: Promise.resolve(), completed: reply.promise });
+                    live.queue.push(localId, { permissionMode: 'always-proceed' }, localId);
+                    await expect(steer({ localId })).resolves.toEqual({ steered: true });
+                }
+                first.reject(Object.assign(new Error('First rejected'), { code: -32602 }));
+                await vi.waitFor(() => expect(draining).toHaveBeenCalledOnce());
+                await checkWakeupApproval(live, 'auto');
+                second.reject(Object.assign(new Error('Second rejected'), { code: -32602 }));
+                await vi.waitFor(() => expect(draining).toHaveBeenCalledTimes(2));
+                await checkWakeupApproval(live, 'review');
+            } finally {
+                first.resolve();
+                second.resolve();
+                gate.resolve();
                 await live.finish();
             }
         });

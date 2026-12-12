@@ -1101,6 +1101,7 @@ export class AcpSdkBackend implements AgentBackend {
      * queue state only after stdin accepted the request without waiting for the turn.
      */
     beginSoftSteerPrompt(sessionId: string, content: PromptContent[], options?: {
+        onRejected?: (error: unknown) => void;
         // Agents that answer each request with its own share (Antigravity)
         // need every response's usage to total the turn.
         onUsage?: (usage: Extract<AgentMessage, { type: 'usage' }>) => void;
@@ -1124,6 +1125,7 @@ export class AcpSdkBackend implements AgentBackend {
             sessionId,
             prompt: content
         }, { timeoutMs: Infinity, dispatchTimeoutMs: 20_000 });
+        const answered = request.completed.then(() => {}, (error) => { options?.onRejected?.(error); });
         const completed = (async () => {
             try {
                 const response = await request.completed;
@@ -1161,7 +1163,6 @@ export class AcpSdkBackend implements AgentBackend {
             });
         });
 
-        const answered = request.completed.then(() => {}, () => {});
         return { dispatched: request.dispatched, answered, completed };
     }
 
