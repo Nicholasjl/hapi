@@ -111,6 +111,7 @@ export class AcpStdioTransport {
     private static readonly RECENT_STDERR_WINDOW = 8_000;
     /** Max stderr attached to the close Error (prefer model-rejection head). */
     private static readonly CLOSE_STDERR_CAP = 4_000;
+    private static readonly STDOUT_EXIT_GRACE_MS = 100;
 
     static async create(options: {
         command: string;
@@ -169,6 +170,9 @@ export class AcpStdioTransport {
 
         this.process.stdout.setEncoding('utf8');
         this.process.stdout.on('data', (chunk) => this.handleStdout(chunk));
+        this.process.stdout.on('end', () => this.handleStdoutLoss());
+        this.process.stdout.on('close', () => this.handleStdoutLoss());
+        this.process.stdout.on('error', (error) => this.handleStdoutLoss(error));
 
         this.process.stderr.setEncoding('utf8');
         this.process.stderr.on('data', (chunk) => {
@@ -263,7 +267,7 @@ export class AcpStdioTransport {
     }
 
     isAlive(): boolean {
-        return !this.closed && !this.exited;
+        return !this.disconnectSignal.aborted;
     }
 
     get disconnectSignal(): AbortSignal {
@@ -302,7 +306,7 @@ export class AcpStdioTransport {
         params?: unknown,
         options?: { timeoutMs?: number; dispatchTimeoutMs?: number }
     ): { dispatched: Promise<void>; completed: Promise<unknown> } {
-        if (this.closed || this.exited) {
+        if (!this.isAlive()) {
             const error = markAcpIndeterminate(this.closeError ?? this.exitError ?? new Error('ACP transport is closed'));
             return { dispatched: Promise.reject(error), completed: Promise.reject(error) };
         }
@@ -420,10 +424,6 @@ export class AcpStdioTransport {
     }
 
     sendNotification(method: string, params?: unknown): void {
-        if (this.closed || this.exited) {
-            return;
-        }
-
         const payload: JsonRpcNotification = {
             jsonrpc: '2.0',
             method,
@@ -465,6 +465,15 @@ export class AcpStdioTransport {
         unregisterActiveAcpTransport(
             this.childPid !== null ? { childPid: this.childPid } : undefined
         );
+    }
+
+    private handleStdoutLoss(error = new Error('ACP stdout closed')): void {
+        if (!this.isAlive()) return;
+        this.disconnection.abort();
+        const timer = setTimeout(() => {
+            if (!this.exited) this.markClosed(error);
+        }, AcpStdioTransport.STDOUT_EXIT_GRACE_MS);
+        timer.unref();
     }
 
     private handleStdout(chunk: string): void {
@@ -590,7 +599,7 @@ export class AcpStdioTransport {
     }
 
     private writePayload(payload: JsonRpcRequest | JsonRpcNotification | JsonRpcResponse): void {
-        if (this.closed) {
+        if (!this.isAlive()) {
             return;
         }
 

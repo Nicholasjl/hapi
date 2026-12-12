@@ -1255,6 +1255,8 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
 
     it('cancels an in-progress reactive wakeup cleanly when the user presses Stop', async () => {
         const backend = new WakeupTestBackend();
+        const replacement = new WakeupTestBackend();
+        const backends = [backend, replacement];
         const { session, queue, client } = makeHarness('always-proceed');
 
         backend.promptScripts.push(async (onUpdate) => {
@@ -1267,7 +1269,7 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
         });
 
         const launcher = new AgyAcpRemoteLauncher(session, {
-            createBackend: () => backend as unknown as AcpSdkBackend,
+            createBackend: () => backends.shift() as unknown as AcpSdkBackend,
             brainDir: tempBrainDir,
             reactivePollMs: 15,
             reactiveSettleMs: 5_000,
@@ -1308,6 +1310,9 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
             expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: 'Turn aborted' });
             expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' });
         });
+        expect(backend.isTransportAlive()).toBe(false);
+        expect(replacement.resumeCalls).toEqual([backend.sessionIdToCreate]);
+        expect(replacement.isTransportAlive()).toBe(true);
 
         queue.close();
         await runPromise;

@@ -621,7 +621,6 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     } finally {
                         this.recoveringStoppedBackend = false;
                     }
-                    this.sendReadyIfIdle();
                 } catch (error) {
                     this.backendLost = true;
                     this.stopMcpBridge();
@@ -1606,7 +1605,6 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             }
             if (!this.recoveringStoppedBackend) this.syncTranscriptCursor();
             session.onSessionFound(acpSessionId);
-            session.client.emitSessionReady();
             if (resumeSessionId === acpSessionId) {
                 const existingTitle = await readAgyConversationTitle(acpSessionId);
                 if (this.shouldExit || signal.aborted) {
@@ -1622,6 +1620,11 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (this.defaultModelId === null) this.defaultModelId = reported;
 
             void backend.refreshSessionInfo(acpSessionId, session.path);
+            if (!bridge || this.bridgeState !== bridge || this.backend !== backend || this.backendLost || !backend.isTransportAlive()) {
+                throw new Error('Antigravity disconnected during startup');
+            }
+            session.client.emitSessionReady();
+            if (this.recoveringStoppedBackend) this.sendReadyIfIdle(disconnected);
         } catch (error) {
             // A half-started process must not serve later turns; the next turn
             // starts agy again and resumes the previous conversation.

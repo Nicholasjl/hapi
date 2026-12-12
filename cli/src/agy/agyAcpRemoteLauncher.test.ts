@@ -5294,6 +5294,50 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         await run;
     });
 
+    it.each([true, false])('withholds Ready if ACP disconnects during title lookup after Stop (retired=%s)', async (retired) => {
+        vi.mocked(probeAgySignIn).mockResolvedValue('inconclusive');
+        const { session, queue, client } = makeSession();
+        const title = Promise.withResolvers<null>();
+        const readTitle = vi.spyOn(agyNativeTitle, 'readAgyConversationTitle').mockResolvedValue(null)
+            .mockImplementationOnce(() => title.promise);
+        const lost = new AbortController();
+        const replacement = Object.assign(new FakeAgyBackend(), { transportDisconnectSignal: lost.signal });
+        if (!retired) replacement.disconnectError = new Error('process still running');
+        const recovered = new FakeAgyBackend();
+        const { run, created } = launch(session, [new FakeAgyBackend(), replacement, recovered]);
+        try {
+            await vi.waitFor(() => expect(client.emitSessionReady).toHaveBeenCalledOnce());
+            const { ping, pending, answer } = bridgeApprovals(client);
+            const call = ping('wakeup');
+            await vi.waitFor(() => expect(pending()).toHaveLength(1));
+            await answer(pending()[0]!, 'abort');
+            await call;
+            await vi.waitFor(() => expect(readTitle).toHaveBeenCalledOnce());
+            replacement.alive = false;
+            lost.abort();
+            title.resolve(null);
+            await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual(expect.objectContaining({
+                type: 'error', message: expect.stringContaining('Failed to restart Antigravity after Stop')
+            })));
+            expect(sessionEvents(client)).not.toContainEqual({ type: 'ready' });
+            expect(client.emitSessionReady).toHaveBeenCalledOnce();
+            expect(replacement.disconnected).toBe(true);
+            if (retired) {
+                queue.push('retry', REVIEW, 'retry');
+                await vi.waitFor(() => expect(recovered.prompts).toHaveLength(1));
+                expect(recovered.resumeCalls).toEqual(['agy-conv-new']);
+            } else {
+                await run;
+                expect(created).toHaveLength(2);
+            }
+        } finally {
+            title.resolve(null);
+            queue.close();
+            await run;
+            readTitle.mockRestore();
+        }
+    });
+
     it('keeps the queued prompt and does not create a new conversation when Stop recovery cannot resume', async () => {
         vi.mocked(probeAgySignIn).mockResolvedValue('inconclusive');
         const { session, queue, client } = makeSession();
