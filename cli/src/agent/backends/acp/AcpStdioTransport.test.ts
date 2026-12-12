@@ -222,10 +222,12 @@ describe('AcpStdioTransport plain-text stdout', () => {
     test('reports itself dead once the agent process exits', async () => {
         const transport = await AcpStdioTransport.create({ command: 'agy', args: ['acp'] });
         expect(transport.isAlive()).toBe(true);
+        expect(transport.disconnectSignal.aborted).toBe(false);
 
         for (const handler of spawnState.exitHandlers) handler(null, 'SIGKILL');
 
         expect(transport.isAlive()).toBe(false);
+        expect(transport.disconnectSignal.aborted).toBe(true);
         await transport.close();
     });
 
@@ -321,6 +323,7 @@ describe('AcpStdioTransport stdin errors', () => {
         expect(spawnState.stdinErrorHandlers).toHaveLength(1);
         spawnState.stdinErrorHandlers[0](failure);
         await expect(pending).rejects.toMatchObject({ code: 'EPIPE' });
+        expect(transport.disconnectSignal.aborted).toBe(true);
         await expect(transport.sendRequest('initialize', {})).rejects.toThrow();
     });
 });

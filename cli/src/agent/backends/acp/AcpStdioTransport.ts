@@ -97,6 +97,7 @@ export class AcpStdioTransport {
     private nextId = 1;
     private protocolError: Error | null = null;
     private guardReleased = false;
+    private readonly disconnection = new AbortController();
     private closed = false;
     private closeError: Error | null = null;
     /** True after process 'exit'; blocks new writes until 'close' drains stderr. */
@@ -203,6 +204,7 @@ export class AcpStdioTransport {
         // list-models can race another `agent` and SIGTERM remaining ACP children.
         this.process.on('exit', (code, signal) => {
             this.exited = true;
+            this.disconnection.abort();
             const attribution = this.formatExitAttribution(code, signal);
             const guardState = describeAgentAcpGuardState(this.childPid);
             logger.debug(`[ACP] process exit ${attribution}`, guardState);
@@ -262,6 +264,10 @@ export class AcpStdioTransport {
 
     isAlive(): boolean {
         return !this.closed && !this.exited;
+    }
+
+    get disconnectSignal(): AbortSignal {
+        return this.disconnection.signal;
     }
 
     /** PID of the spawned ACP agent process, when known. */
@@ -604,6 +610,7 @@ export class AcpStdioTransport {
 
         this.closed = true;
         this.closeError = error;
+        this.disconnection.abort();
         this.rejectAllPending(error);
     }
 

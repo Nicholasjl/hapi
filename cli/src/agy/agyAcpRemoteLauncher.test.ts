@@ -1058,9 +1058,11 @@ describe('AgyAcpRemoteLauncher', () => {
         });
     });
 
-    it('resumes in a fresh agy acp process when agy reports a sign-in after resume fails', async () => {
+    it.each(['rejection', 'disconnect'] as const)('resumes in a fresh agy acp process when agy reports a sign-in after resume fails (%s)', async (failure) => {
         const { session, queue, client } = makeSession('agy-conv-old');
-        const stale = new FakeAgyBackend();
+        const lost = new AbortController();
+        const stale = Object.assign(new FakeAgyBackend(), { transportDisconnectSignal: lost.signal });
+        if (failure === 'disconnect') stale.resumeSessionGate = async () => { lost.abort(); };
         stale.resumeError = new Error('Authentication required');
         const fresh = new FakeAgyBackend();
         vi.mocked(probeAgySignIn).mockResolvedValueOnce('signed-in');
@@ -1070,6 +1072,7 @@ describe('AgyAcpRemoteLauncher', () => {
 
         expect(stale.calls).toEqual(['initialize']);
         expect(stale.disconnected).toBe(true);
+        if (failure === 'disconnect') expect(mcpBridgeHarness.stop).toHaveBeenCalledTimes(2);
         expect(fresh.resumeCalls).toEqual(['agy-conv-old']);
         expect(fresh.calls).toEqual(['initialize']);
         expect(session.sessionId).toBe('agy-conv-old');
@@ -3328,7 +3331,8 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
 
     it('wires buildHapiMcpBridge with agy skillLookup, passes mcpServers across new/resume/relaunch, protects manual titles, and stops bridge on cleanup', async () => {
         const { session, queue, client } = makeSession();
-        const backend1 = new FakeAgyBackend();
+        const oldConnection = new AbortController();
+        const backend1 = Object.assign(new FakeAgyBackend(), { transportDisconnectSignal: oldConnection.signal });
         backend1.supportsSystemPromptAppend = true;
         backend1.promptScripts.push(async () => {
             backend1.alive = false;
@@ -3378,6 +3382,7 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
 
         queue.push('after crash', REVIEW, 'msg-2');
         await vi.waitFor(() => expect(backend2.resumeSessionConfigs).toHaveLength(1));
+        oldConnection.abort();
         expect(mcpBridgeHarness.calls).toHaveLength(2);
         expect(mcpBridgeHarness.stop).toHaveBeenCalledTimes(1);
         expect(backend2.resumeSessionConfigs[0]).toMatchObject({
@@ -4074,6 +4079,71 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         } finally {
             queue.close();
             await run;
+        }
+    });
+
+    it.each(['set_mode', 'idle'] as const)('revokes an authenticated MCP connection when ACP closes during %s', async (stage) => {
+        const { session, queue, client } = makeSession();
+        const lost = new AbortController();
+        const backend = Object.assign(new FakeAgyBackend(), { transportDisconnectSignal: lost.signal });
+        const replacement = new FakeAgyBackend();
+        const inspect = vi.spyOn(peerMessages, 'inspectPeer').mockResolvedValue({} as never);
+        const format = vi.spyOn(peerMessages, 'formatInspectPeerReport').mockReturnValue('Peer report');
+        const servers: Array<Awaited<ReturnType<typeof startHappyServer>>> = [];
+        const stop = vi.fn();
+        const { run } = launch(session, [backend, replacement], {
+            buildMcpBridge: async (api, options) => {
+                const server = await startHappyServer(api, { ...options, enableLinkPr: false });
+                servers.push(server);
+                return { server: { ...server, stop }, mcpServers: {} };
+            }
+        });
+        const mcp = new Client({ name: 'agy-disconnect-test', version: '1' });
+        const mode = { permissionMode: 'always-proceed' } as const;
+        const closeTransport = () => {
+            backend.alive = false;
+            lost.abort();
+        };
+        try {
+            session.setPermissionMode(mode.permissionMode);
+            queue.push('first', mode, 'first');
+            await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+            const server = servers[0]!;
+            await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+                requestInit: { headers: { Authorization: `Bearer ${server.authToken}` } }
+            }));
+            const read = { name: 'inspect_peer', arguments: { sessionIdPrefix: 'peer-1234' } };
+            await expect(mcp.callTool(read)).resolves.toMatchObject({ isError: false });
+            if (stage === 'set_mode') {
+                backend.setMode = async () => {
+                    closeTransport();
+                    throw new Error('ACP write failed');
+                };
+                queue.push('second', mode, 'second');
+                await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'abort-restore', text: 'second' }));
+            } else {
+                session.setPermissionMode('request-review');
+                const pending = mcp.callTool(read);
+                await vi.waitFor(() => expect(Object.keys(agentState(client).requests ?? {})).toHaveLength(1));
+                closeTransport();
+                expect(Object.keys(agentState(client).requests ?? {})).toHaveLength(0);
+                await expect(pending).resolves.toMatchObject({ isError: true });
+                session.setPermissionMode(mode.permissionMode);
+            }
+            await expect(mcp.callTool(read)).resolves.toMatchObject({ isError: true });
+            expect(stop).toHaveBeenCalledOnce();
+            queue.push('after loss', mode, 'third');
+            await vi.waitFor(() => expect(replacement.prompts).toHaveLength(1));
+            expect(servers).toHaveLength(2);
+            await expect(mcp.callTool(read)).resolves.toMatchObject({ isError: true });
+            expect(inspect).toHaveBeenCalledOnce();
+        } finally {
+            queue.close();
+            await run;
+            await mcp.close();
+            for (const server of servers) server.stop();
+            format.mockRestore();
+            inspect.mockRestore();
         }
     });
 

@@ -1062,9 +1062,15 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     }
 
     private invalidateLostTransport(backend: AcpSdkBackend, error: unknown): void {
-        if (this.backend !== backend || !isAcpIndeterminateError(error)) return;
+        if (isAcpIndeterminateError(error)) this.revokeBackendBridge(backend);
+    }
+
+    private revokeBackendBridge(backend: AcpSdkBackend): void {
+        if (this.backend !== backend || !this.bridgeState) return;
         this.backendLost = true;
         this.stopMcpBridge();
+        this.permissionHandler?.cancelBridgeApprovals('Antigravity disconnected');
+        this.wakeOnBridgeIdle?.();
     }
 
     private bridgePolicy(): { autoApprove: boolean; grantScope: string } {
@@ -1114,7 +1120,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         if (this.shouldExit || context.signal?.aborted) {
             return { approved: false, reason: 'Session is not active' };
         }
-        if (this.backendLost || this.turn?.aborted) return { approved: false, reason: 'Turn aborted' };
+        if (this.backendLost || !this.backend?.isTransportAlive() || this.turn?.aborted) {
+            return { approved: false, reason: 'Turn aborted' };
+        }
         if (isSafeAgyHapiMcpTool(toolName)) {
             return { approved: true };
         }
@@ -1498,6 +1506,17 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             });
 
             await backend.initialize();
+            if (this.shouldExit || signal.aborted) throw new Error('ACP start aborted');
+            if (!this.bridgeState) await this.startMcpBridge(titleSync);
+            const bridge = this.bridgeState;
+            const disconnected = backend.transportDisconnectSignal;
+            if (disconnected?.aborted) {
+                this.revokeBackendBridge(backend);
+                throw new Error('Antigravity disconnected during startup');
+            }
+            disconnected?.addEventListener('abort', () => {
+                if (this.bridgeState === bridge) this.revokeBackendBridge(backend);
+            }, { once: true });
             if (this.recoveringStoppedBackend && supportsAgyLiveIdleWakeups(backend.getAgentVersion())) {
                 const turn = createIdleWakeupTurn(this.lastTranscriptStepIndex);
                 backend.installIdleMessageHandler?.((update) => this.handleTurnUpdate(turn, update));
