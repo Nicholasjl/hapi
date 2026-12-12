@@ -266,18 +266,27 @@ describe('HermesRemoteLauncher', () => {
         }
     })
 
-    it('drops negotiated commands when the replacement child has no catalog', async () => {
+    it('invalidates the old catalog before the replacement child finishes initializing', async () => {
         const session = createFakeSession()
+        const initializing = Promise.withResolvers<void>()
         const running = new HermesRemoteLauncher(session as unknown as HermesSession).launch()
         try {
             await vi.waitFor(() => expect(session.onSessionFound).toHaveBeenCalledOnce())
             const previous = backendMockState.instances[0]
             previous.emitCommands('hermes-new-1', [{ name: 'old-only' }])
+            const live = session.client.updateMetadata.mock.calls.at(-1)![0]({})
             previous.markDead()
             const replacement = createFakeBackend()
+            replacement.initialize.mockReturnValueOnce(initializing.promise)
             replacement.getAvailableCommands.mockReturnValue([])
             vi.mocked(createHermesBackend).mockReturnValueOnce(replacement as never)
             session.queue.push('next', { permissionMode: 'default' }, 'next')
+            await vi.waitFor(() => expect(replacement.initialize).toHaveBeenCalledOnce())
+            const recovering = session.client.updateMetadata.mock.calls.at(-1)![0](live)
+            expect(recovering.slashCommands).toEqual([])
+            expect(recovering.hermesCatalogRevision).toBeTruthy()
+            expect(recovering.hermesCatalogRevision).not.toBe(live.hermesCatalogRevision)
+            initializing.resolve()
             await vi.waitFor(() => expect(replacement.prompt).toHaveBeenCalledOnce())
             const list = session.getRpcHandler(RPC_METHODS.ListSlashCommands)!
             const result = await list() as { commands: { name: string }[] }
@@ -289,6 +298,7 @@ describe('HermesRemoteLauncher', () => {
             replacement.emitCommands('hermes-new-1', [{ name: 'new-only' }])
             expect(await list()).toMatchObject({ commands: expect.arrayContaining([expect.objectContaining({ name: 'new-only' })]) })
         } finally {
+            initializing.resolve()
             await session.kill()
             await running
         }

@@ -245,8 +245,10 @@ export class HermesRemoteLauncher extends RemoteLauncherBase {
         this.backend = backend
         this.disconnectPromise = undefined
         this.cachedAvailableCommands = null
-        if (opts.respawn || session.client.getMetadata()?.slashCommands?.length) {
-            session.client.updateMetadata(metadata => ({ ...metadata, slashCommands: [] }))
+        const previous = session.client.getMetadata()
+        if (opts.respawn || previous?.hermesCatalogRevision || previous?.slashCommands?.length) {
+            const revision = randomUUID()
+            session.client.updateMetadata(metadata => ({ ...metadata, hermesCatalogRevision: revision, slashCommands: [] }))
         }
 
         if (this.titleSync) {
