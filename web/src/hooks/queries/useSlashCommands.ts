@@ -61,6 +61,7 @@ export function useSlashCommands(
         const builtin = getBuiltinSlashCommands(agentType)
 
         if (query.data?.success && query.data.commands) {
+            if (agentType === 'hermes') return query.data.commands
             return mergeSlashCommands([...builtin, ...query.data.commands])
         }
 

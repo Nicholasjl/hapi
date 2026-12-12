@@ -6,7 +6,7 @@ import { useSlashCommands } from './useSlashCommands'
 
 it('drops the previous Hermes child’s commands while the replacement catalog loads', async () => {
     const getSlashCommands = vi.fn<ApiClient['getSlashCommands']>()
-        .mockResolvedValueOnce({ success: true, commands: [{ name: 'old-only', source: 'builtin' }] })
+        .mockResolvedValueOnce({ success: true, commands: [{ name: 'old-only', source: 'builtin' }, { name: 'tools', source: 'builtin' }] })
         .mockResolvedValue({ success: true, commands: [] })
     const api = { getSlashCommands } as unknown as ApiClient
     const client = new QueryClient()
@@ -16,8 +16,10 @@ it('drops the previous Hermes child’s commands while the replacement catalog l
     })
     const names = () => result.current.commands.map(command => command.name)
     await waitFor(() => expect(names()).toContain('old-only'))
+    expect(names()).toEqual(['old-only', 'tools'])
     rerender('replacement')
     expect(names()).not.toContain('old-only')
     expect(names()).toContain('help')
     await waitFor(() => expect(getSlashCommands).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(names()).toEqual([]))
 })

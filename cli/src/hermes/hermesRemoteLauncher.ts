@@ -18,11 +18,7 @@ import {
     type RemoteLauncherExitReason
 } from '@/modules/common/remote/RemoteLauncherBase'
 import { settleAcpLauncherShutdown } from '@/modules/common/remote/settleAcpLauncherShutdown'
-import {
-    listSlashCommands,
-    type ListSlashCommandsResponse,
-    type SlashCommand
-} from '@/modules/common/slashCommands'
+import type { ListSlashCommandsResponse, SlashCommand } from '@/modules/common/slashCommands'
 import { RemoteModeDisplay } from '@/ui/ink/RemoteModeDisplay'
 import type { HermesSession } from './session'
 import { hermesAcpModeForPermission, type HermesPermissionMode } from './types'
@@ -228,16 +224,17 @@ export class HermesRemoteLauncher extends RemoteLauncherBase {
                 })
             }
         }
-        const baseCommands = await listSlashCommands('hermes', this.session.path)
-            .catch(() => getBuiltinSlashCommands('hermes'))
-        const negotiated: SlashCommand[] = (this.cachedAvailableCommands ?? []).map((command) => ({
+        if (this.cachedAvailableCommands === null) {
+            return { success: true, commands: getBuiltinSlashCommands('hermes') }
+        }
+        const negotiated: SlashCommand[] = this.cachedAvailableCommands.map((command) => ({
             name: command.name,
             description: command.description,
             source: 'builtin'
         }))
         return {
             success: true,
-            commands: mergeSlashCommands([...baseCommands, ...negotiated])
+            commands: mergeSlashCommands(negotiated)
         }
     }
 

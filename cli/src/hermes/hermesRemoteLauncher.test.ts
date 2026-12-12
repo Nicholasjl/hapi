@@ -241,20 +241,22 @@ describe('HermesRemoteLauncher', () => {
         const running = new HermesRemoteLauncher(session as unknown as HermesSession).launch()
         try {
             await vi.waitFor(() => expect(session.onSessionFound).toHaveBeenCalledOnce())
-            backendMockState.instances[0].emitCommands('hermes-new-1', [{ name: 'steer' }, { name: 'live' }])
-            const result = await session.getRpcHandler(RPC_METHODS.ListSlashCommands)!() as { commands: { name: string }[] }
-            expect(result.commands.map(command => command.name)).toContain('live')
-            expect(result.commands.map(command => command.name)).not.toContain('steer')
+            const backend = backendMockState.instances[0]
+            const list = session.getRpcHandler(RPC_METHODS.ListSlashCommands)!
+            backend.emitCommands('hermes-new-1', [{ name: 'tools' }])
+            expect(await list()).toMatchObject({ commands: [{ name: 'tools' }] })
+            backend.emitCommands('hermes-new-1', [{ name: 'steer' }, { name: 'live' }])
+            expect(await list()).toMatchObject({ commands: [{ name: 'live' }] })
             expect(getBuiltinSlashCommands('hermes').map(command => command.name)).not.toContain('steer')
             const update = session.client.updateMetadata.mock.calls.at(-1)![0]
             const live = update({})
             expect(live.slashCommands).toEqual(['live'])
             expect(live.hermesCatalogRevision).toBeTruthy()
-            const backend = backendMockState.instances[0]
             session.client.updateMetadata.mockClear()
             backend.emitCommands('hermes-new-1', [{ name: 'live' }])
             expect(session.client.updateMetadata).not.toHaveBeenCalled()
             backend.emitCommands('hermes-new-1', [])
+            expect(await list()).toEqual({ success: true, commands: [] })
             const cleared = session.client.updateMetadata.mock.calls[0][0](live)
             expect(cleared.slashCommands).toEqual([])
             expect(cleared.hermesCatalogRevision).not.toBe(live.hermesCatalogRevision)
