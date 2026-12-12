@@ -287,7 +287,7 @@ export interface ClientToServerEvents {
         time: number
     }) => void
     'messages-consumed': (
-        data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean; claimId?: string },
+        data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean; maintenance?: boolean; claimId?: string },
         ack?: (response: { ok: boolean }) => void
     ) => void
     'messages-indeterminate': (data: { sid: string; localIds: string[] }) => void

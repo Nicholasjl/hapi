@@ -538,7 +538,7 @@ describe('HermesRemoteLauncher', () => {
             expect(backend.prompt).toHaveBeenCalledOnce()
             expect(backend.prompt.mock.calls[0][1]).toEqual([{ type: 'text', text: 'next' }])
             expect(session.client.emitMessagesConsumed.mock.calls).toEqual([
-                [['switch'], { claimId: session.client.setMessageDeliveryState.mock.calls[0][2] }],
+                [['switch'], { claimId: session.client.setMessageDeliveryState.mock.calls[0][2], maintenance: true }],
                 [['next'], { claimId: session.client.setMessageDeliveryState.mock.calls[1][2] }]
             ])
             expect(session.onThinkingChange).toHaveBeenNthCalledWith(1, true)

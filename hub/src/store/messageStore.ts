@@ -33,6 +33,7 @@ import {
     minFutureScheduledAtBySessionIds,
     countMessages,
     markMessagesInvoked,
+    markMessagesSwept,
     markMessagesIndeterminate,
     markDispatchingMessagesIndeterminate,
     setMessagesDeliveryState,
@@ -40,12 +41,15 @@ import {
     mergeSessionMessages,
     moveUninvokedScheduledMessages,
     moveUninvokedMessages,
+    type CopyStoredMessageInput,
     copyMessageToSession as copyStoredMessageToSession,
     copyMessagesToSession as copyStoredMessagesToSession,
     addMessageSweepingLiveSnapshots,
     deleteLiveTextSnapshots,
     getAllMessages,
+    getInvokedMessages,
     getMessagesAfterSeq,
+    getMessagesPage,
     getMaxSeq,
     getMinSeq,
     getMessageSeqById,
@@ -78,8 +82,8 @@ export class MessageStore {
         return truncateOpenCodeRewind(this.db, sessionId, cutoffSeq, boundaryId)
     }
 
-    addMessage(sessionId: string, content: unknown, localId?: string, scheduledAt?: number | null, createdAt?: number): StoredMessage {
-        return addMessage(this.db, sessionId, content, localId, scheduledAt, createdAt)
+    addMessage(sessionId: string, content: unknown, localId?: string, scheduledAt?: number | null, createdAt?: number, receivedAt?: number): StoredMessage {
+        return addMessage(this.db, sessionId, content, localId, scheduledAt, createdAt, receivedAt)
     }
     addMessageSweepingLiveSnapshots(
         sessionId: string,
@@ -119,7 +123,7 @@ export class MessageStore {
 
     copyMessageToSession(
         sessionId: string,
-        message: Pick<StoredMessage, 'content' | 'createdAt' | 'localId' | 'invokedAt' | 'scheduledAt' | 'deliveryState'>
+        message: CopyStoredMessageInput
     ): StoredMessage {
         // 中文注释：重复会话合并时需要保留源消息的时间戳和排队信息，因此走专门的复制入口而不是普通 addMessage。
         return copyStoredMessageToSession(this.db, sessionId, message)
@@ -127,7 +131,7 @@ export class MessageStore {
 
     copyMessagesToSession(
         sessionId: string,
-        messages: Array<Pick<StoredMessage, 'content' | 'createdAt' | 'localId' | 'invokedAt' | 'scheduledAt' | 'deliveryState'>>
+        messages: CopyStoredMessageInput[]
     ): number {
         return copyStoredMessagesToSession(this.db, sessionId, messages)
     }
@@ -136,8 +140,16 @@ export class MessageStore {
         return getAllMessages(this.db, sessionId)
     }
 
+    getInvokedMessages(sessionId: string): StoredMessage[] {
+        return getInvokedMessages(this.db, sessionId)
+    }
+
     getMessagesAfterSeq(sessionId: string, afterSeq: number): StoredMessage[] {
         return getMessagesAfterSeq(this.db, sessionId, afterSeq)
+    }
+
+    getMessagesPage(sessionId: string, afterSeq: number, limit: number): StoredMessage[] {
+        return getMessagesPage(this.db, sessionId, afterSeq, limit)
     }
 
     getMaxSeq(sessionId: string): number {
@@ -299,16 +311,6 @@ export class MessageStore {
         })()
     }
 
-    matchingHermesDispatch(sessionId: string, localIds: string[], claimId: string): string[] {
-        const rows = prepareCached(this.db, `
-            SELECT local_id FROM messages
-            WHERE session_id = ? AND local_id IN (${localIds.map(() => '?').join(', ')})
-              AND invoked_at IS NULL AND delivery_state IN (?, ?)
-            ORDER BY seq
-        `).all(sessionId, ...localIds, `dispatching:${claimId}`, `indeterminate:${claimId}`) as Array<{ local_id: string }>
-        return rows.map(row => row.local_id)
-    }
-
     holdQueuedMessage(sessionId: string, messageId: string): void {
         prepareCached(this.db, `
             UPDATE messages SET delivery_state = 'held'
@@ -325,8 +327,17 @@ export class MessageStore {
         return claimIndeterminateMessage(this.db, sessionId, messageId)
     }
 
-    markMessagesInvoked(sessionId: string, localIds: string[], invokedAt: number): number {
-        return markMessagesInvoked(this.db, sessionId, localIds, invokedAt)
+    markMessagesSwept(sessionId: string, localIds: string[], sweptAt: number): number {
+        return markMessagesSwept(this.db, sessionId, localIds, sweptAt)
+    }
+
+    markMessagesInvoked(
+        sessionId: string,
+        localIds: string[],
+        invokedAt: number,
+        options?: { agentDelivered?: boolean }
+    ): number {
+        return markMessagesInvoked(this.db, sessionId, localIds, invokedAt, options)
     }
 
     markDispatchingMessagesIndeterminate(sessionId: string): string[] {

@@ -517,10 +517,10 @@ export class HermesRemoteLauncher extends RemoteLauncherBase {
             let settled = false
             const localIds = batch.items.flatMap(item => item.localId ? [item.localId] : [])
             const claimId = randomUUID()
-            const consume = (idle = false) => {
+            const consume = (options?: { clearQueuedThinkingGrace?: boolean; maintenance?: boolean }) => {
                 settled = true
                 session.queue.releaseBatch(batch)
-                session.client.emitMessagesConsumed(localIds, { claimId, ...(idle ? { clearQueuedThinkingGrace: true } : {}) })
+                session.client.emitMessagesConsumed(localIds, { claimId, ...options })
             }
             const persistDelivery = async (state: 'queued' | 'dispatching') => {
                 let backoff = 500
@@ -619,7 +619,7 @@ export class HermesRemoteLauncher extends RemoteLauncherBase {
                         session.sendSessionEvent({ type: 'message', message: `Hermes model switched to ${commandModel}.` })
                     }
                     const idle = session.queue.size() === 0 && !this.shouldExit
-                    consume(idle)
+                    consume(idle ? { clearQueuedThinkingGrace: true } : { maintenance: true })
                     if (idle) {
                         session.onThinkingChange(false)
                         sendReady()
