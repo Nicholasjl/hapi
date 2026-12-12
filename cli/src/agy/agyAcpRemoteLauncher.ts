@@ -438,7 +438,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     }> = [];
     // Background `run_command` entries awaiting completion across turns.
     private readonly backgroundCommands: AgyOpenBackgroundCommand[] = [];
-    private readonly openCommandCards = new Set<string>();
+    private readonly openExecutionCards = new Map<string, 'command' | 'mcp'>();
     // The hub's background-task indicator state: the commands agy left
     // running, keyed by ACP call id, mirrored to the hub as a full
     // system/background_tasks_changed snapshot on every membership change.
@@ -687,8 +687,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 const { grantScope } = this.bridgePolicy();
                 return {
                     signal: bridge.requests.signal,
-                    isCurrent: (name) => isSafeAgyHapiMcpTool(name)
-                        || (revision === this.dispatchRevision && grantScope === this.bridgePolicy().grantScope)
+                    isCurrent: (name, decision) => {
+                        if (isSafeAgyHapiMcpTool(name)) return true;
+                        if (revision !== this.dispatchRevision) return false;
+                        if (decision?.approved && decision.source === 'user') return true;
+                        return grantScope === this.bridgePolicy().grantScope;
+                    }
                 };
             },
             authorizeToolCall: async (toolName, args, context) => {
@@ -1096,7 +1100,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (answer.decision === 'approved_for_session' && grantScope === this.bridgePolicy().grantScope) {
                 this.sessionApprovedBridgeTools.add(grant);
             }
-            return { approved: true };
+            return { approved: true, source: 'user' };
         }
         return {
             approved: false,
@@ -1624,14 +1628,15 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 await handler?.cancelAll('Antigravity stopped');
             } finally {
                 await this.disconnectBackend(backend);
-                const unsettled = new Set(this.openCommandCards);
-                for (const { callId } of this.backgroundCommands) unsettled.add(callId);
-                for (const callId of unsettled) {
+                for (const { callId } of this.backgroundCommands) this.openExecutionCards.set(callId, 'command');
+                for (const [callId, kind] of this.openExecutionCards) {
                     this.forwardAgentMessage({
                         type: 'tool_result',
                         id: callId,
                         status: 'failed',
-                        output: { stderr: 'Antigravity stopped before reporting the command result.' }
+                        output: kind === 'command'
+                            ? { stderr: 'Antigravity stopped before reporting the command result.' }
+                            : 'Antigravity stopped before reporting the tool result.'
                     });
                 }
                 this.clearBackendCommands();
@@ -1680,6 +1685,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         let deferred = false;
         const swarmBoardCommand = !internalWakeup ? parseAgySwarmBoardCommand(message) : null;
         const session = this.session;
+        const previousDispatch = this.lastUserDispatch;
         const userDispatch = internalWakeup ? null : {
             permissionMode: mode.permissionMode,
             sessionModeAtTurnStart: session.getPermissionMode() as PermissionMode | undefined
@@ -1908,6 +1914,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 if (isAcpIndeterminateError(error)) {
                     turn.deliveryIndeterminate = true;
                     this.backendLost = true;
+                } else if (userDispatch && this.lastUserDispatch === userDispatch
+                    && error instanceof Error && 'code' in error && typeof error.code === 'number') {
+                    this.recordUserDispatch(previousDispatch);
                 }
                 if (!turn.aborted) {
                     this.reportTurnError(`Antigravity prompt failed: ${errorMessage(error)}`);
@@ -2745,7 +2754,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
 
     private clearBackendCommands(): void {
         this.backgroundCommands.length = 0;
-        this.openCommandCards.clear();
+        this.openExecutionCards.clear();
         this.retainedAmbiguousCompletions.length = 0;
         this.nativeToolNames.clear();
         this.syntheticCallAliases.clear();
@@ -2769,8 +2778,15 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 this.messageBuffer.addMessage(message.text, 'assistant');
                 break;
             case 'tool_call':
-                if (message.nativeName === 'run_command' && message.status === 'in_progress') {
-                    this.openCommandCards.add(message.id);
+                if (message.status === 'in_progress') {
+                    if (message.nativeName === 'run_command') {
+                        this.openExecutionCards.set(message.id, 'command');
+                    } else if (message.nativeName?.startsWith(DIRECT_HAPI_MCP_PREFIX)
+                        || (converted?.type === 'tool-call' && converted.name.startsWith(DIRECT_HAPI_MCP_PREFIX))) {
+                        this.openExecutionCards.set(message.id, 'mcp');
+                    }
+                } else if (message.status === 'completed' || message.status === 'failed') {
+                    this.openExecutionCards.delete(message.id);
                 }
                 if (message.status === 'pending' || message.status === 'in_progress') {
                     this.messageBuffer.addMessage(`Tool: ${message.title ?? message.name}`, 'tool');
@@ -2780,7 +2796,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 this.messageBuffer.addMessage(message.message, 'status');
                 break;
             case 'tool_result':
-                this.openCommandCards.delete(message.id);
+                this.openExecutionCards.delete(message.id);
                 break;
             case 'generated_image':
             case 'usage':

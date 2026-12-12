@@ -106,12 +106,12 @@ export type HapiMcpToolName =
     | 'skill_lookup';
 
 export type HapiMcpToolApprovalResult =
-    | { approved: true }
+    | { approved: true; source?: 'user' }
     | { approved: false; reason?: string };
 
 export type HapiMcpToolCallScope = {
     signal: AbortSignal;
-    isCurrent?: (name: HapiMcpToolName) => boolean;
+    isCurrent?: (name: HapiMcpToolName, decision?: HapiMcpToolApprovalResult) => boolean;
 };
 
 type CancellableToolContext = {
@@ -246,7 +246,7 @@ function createHapiMcpServer(
             const request = requestAbortStorage?.getStore();
             const signal = AbortSignal.any([serverAbortSignal, extra?.signal, request?.disconnect, request?.turn?.signal]
                 .filter((source): source is AbortSignal => source !== undefined));
-            const superseded = () => request?.turn?.isCurrent?.(name) === false;
+            const superseded = (decision?: HapiMcpToolApprovalResult) => request?.turn?.isCurrent?.(name, decision) === false;
             const cancelled = (reason?: string) => ({
                 content: [{
                     type: 'text' as const,
@@ -275,13 +275,13 @@ function createHapiMcpServer(
                         onSettled: (callback) => { onSettled = callback; }
                     });
                     if (signal.aborted) return cancelled(decision.approved ? undefined : decision.reason);
-                    if (superseded()) return cancelled('Prompt superseded this request');
                     if (!decision.approved) {
                         return {
                             content: [{ type: 'text' as const, text: decision.reason?.trim() || `Permission denied for ${name}` }],
                             isError: true,
                         };
                     }
+                    if (superseded(decision)) return cancelled('Prompt superseded this request');
                 } catch (error) {
                     const message = error instanceof Error ? error.message : String(error);
                     logger.debug(`[hapiMCP] Authorization failed for ${name}:`, message);
