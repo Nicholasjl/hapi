@@ -298,14 +298,31 @@ function promptTextForEcho(prompt: PromptContent[]): string {
 type AgyUserDispatch = {
     permissionMode: PermissionMode;
     sessionModeAtTurnStart: PermissionMode | undefined;
+    uncertain?: boolean;
 };
+
+type AgySteerScope = {
+    previous: AgyUserDispatch | null;
+    current: AgyUserDispatch;
+    uncertain: AgyUserDispatch;
+    deliveries: Map<AgyUserDispatch, 'dispatched' | 'uncertain'>;
+};
+
+function effectiveSteerDispatch(scope: AgySteerScope): AgyUserDispatch | null {
+    if (scope.deliveries.size === 0) return scope.previous;
+    if (!scope.previous?.uncertain && scope.previous?.permissionMode === scope.current.permissionMode) return scope.current;
+    for (const delivery of scope.deliveries.values()) {
+        if (delivery === 'dispatched') return scope.current;
+    }
+    return scope.uncertain;
+}
 
 type AgyTurn = {
     internalWakeup: boolean;
     deliveryIndeterminate: boolean;
     modeHash: string;
     steerConfigKey: string;
-    steerDispatch?: { previous: AgyUserDispatch | null; current: AgyUserDispatch; count: number };
+    steerDispatch?: AgySteerScope;
     aborted: boolean;
     stopReason: string | null;
     sentAt: number | null;
@@ -1026,6 +1043,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
 
     private bridgePolicy(): { autoApprove: boolean; grantScope: string } {
         const live = (this.session.getPermissionMode() as PermissionMode | undefined) ?? 'request-review';
+        if (this.lastUserDispatch?.uncertain) {
+            return { autoApprove: false, grantScope: `uncertain-${this.dispatchRevision}:${live}` };
+        }
         const dispatched = this.lastUserDispatch?.permissionMode;
         return {
             autoApprove: live === 'always-proceed' && dispatched === 'always-proceed',
@@ -1240,7 +1260,6 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     // The live stream already rendered this wakeup: settle it before the
                     // transcript conversion would mirror its commands as synthetic ones.
                     if (live) await this.settleLiveWakeup();
-                    else await this.advanceBackendCursor();
                     if (abortController.signal.aborted || this.stoppedBackendRetirement || this.shouldExit) {
                         session.onThinkingChange(false);
                         return;
@@ -1257,18 +1276,38 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     const renderedFromTranscript = new Map(
                         this.backgroundCommands.filter((e) => e.synthetic).map((e) => [e.callId, e.taskId] as const)
                     );
-                    const tracked = live ? [...this.backgroundCommands] : this.backgroundCommands;
+                    const tracked = [...this.backgroundCommands];
                     const converted = convertAgyReactiveSteps(acpSessionId, inspection.steps, tracked);
-                    if (live) this.backgroundCommands.splice(0, Infinity, ...this.backgroundCommands.filter((entry) => tracked.includes(entry)));
+                    const started = tracked.filter((entry) => !this.backgroundCommands.includes(entry));
+                    this.backgroundCommands.splice(0, Infinity, ...this.backgroundCommands.filter((entry) => tracked.includes(entry)));
                     if (!this.backgroundCommands.some((entry) => entry.synthetic)) {
                         this.retainedAmbiguousCompletions.length = 0;
                     }
-                    for (const msg of converted.messages) {
-                        // Live mode forwards only the end of a card the transcript rendered.
-                        if (!live || (msg.type === 'tool_result' && renderedFromTranscript.has(msg.id))) {
-                            if (live && msg.type === 'tool_result') this.noteSettledFromTranscript(renderedFromTranscript.get(msg.id));
+                    if (live) {
+                        for (const msg of converted.messages) {
+                            if (msg.type !== 'tool_result' || !renderedFromTranscript.has(msg.id)) continue;
+                            this.noteSettledFromTranscript(renderedFromTranscript.get(msg.id));
                             this.forwardAgentMessage(this.showQuestionCard(msg));
                         }
+                    } else {
+                        const publish = () => {
+                            const stopped = abortController.signal.aborted;
+                            if (!stopped) this.backgroundCommands.push(...started);
+                            for (const msg of converted.messages) {
+                                if (stopped && (msg.type === 'tool_call' || msg.type === 'tool_result')
+                                    && started.some((entry) => entry.callId === msg.id)) continue;
+                                this.forwardAgentMessage(this.showQuestionCard(msg));
+                            }
+                        };
+                        if (started.length === 0) publish();
+                        else abortController.signal.addEventListener('abort', publish, { once: true });
+                        await this.advanceBackendCursor();
+                        abortController.signal.removeEventListener('abort', publish);
+                        if (abortController.signal.aborted || this.stoppedBackendRetirement || this.shouldExit) {
+                            session.onThinkingChange(false);
+                            return;
+                        }
+                        if (started.length > 0) publish();
                     }
                     this.registerTranscriptBackgroundTasks();
                     this.retireSettledBackgroundTasks();
@@ -2175,12 +2214,18 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         let resolved = false;
         let steerCounted = false;
         let forgetEcho = () => {};
-        let retractDispatch = () => {};
+        let uncertain = false;
+        let refreshDispatch = () => {};
+        const noteUncertain = () => {
+            if (resolved) return;
+            uncertain = true;
+            refreshDispatch();
+        };
         const markIndeterminate = () => {
             if (resolved) return;
+            noteUncertain();
             resolved = true;
             forgetEcho();
-            retractDispatch();
             if (session.queue.markReservationIndeterminate(taken)) {
                 session.client.emitSteerIndeterminate([localId]);
             }
@@ -2189,10 +2234,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (resolved) return;
             resolved = true;
             forgetEcho();
-            retractDispatch();
             if (steerCounted) {
                 steerCounted = false;
                 turn.steersTaken -= 1;
+                refreshDispatch();
             }
             if (!taken.originIndeterminate
                 && !await session.client.setSteerDeliveryState([localId], 'queued')) {
@@ -2252,6 +2297,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 {
                     onRejected: (error) => {
                         if (isExplicitPromptRejection(error)) void restoreQueued();
+                        else noteUncertain();
                     },
                     onUsage: (usage) => {
                         // Answered after its turn ended: the turn's summary is already
@@ -2290,6 +2336,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (resolved) return;
             resolved = true;
             forgetEcho();
+            uncertain = false;
+            refreshDispatch();
             session.queue.commitReservation(taken);
             this.messageBuffer.addMessage(taken.item.message, 'user');
             session.client.emitMessagesConsumed([localId], { steered: true });
@@ -2312,14 +2360,25 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         }
 
         if (steerCounted && turn.internalWakeup && this.turn === turn && this.backend === backend && !turn.aborted && !this.backendLost && !this.shouldExit) {
-            const scope = turn.steerDispatch ??= { previous: this.lastUserDispatch, current: steerDispatch, count: 0 };
-            if (scope.count++ === 0) this.recordUserDispatch(scope.current);
-            retractDispatch = () => {
-                if (--scope.count === 0 && this.lastUserDispatch === scope.current) {
-                    turn.steerDispatch = undefined;
-                    this.recordUserDispatch(scope.previous);
-                }
+            const scope = turn.steerDispatch ??= {
+                previous: this.lastUserDispatch,
+                current: steerDispatch,
+                uncertain: {
+                    ...steerDispatch,
+                    permissionMode: steerDispatch.permissionMode === 'always-proceed'
+                        ? this.lastUserDispatch?.permissionMode ?? 'request-review' : steerDispatch.permissionMode,
+                    uncertain: true
+                },
+                deliveries: new Map<AgyUserDispatch, 'dispatched' | 'uncertain'>()
             };
+            refreshDispatch = () => {
+                if (this.turn !== turn) return;
+                if (steerCounted) scope.deliveries.set(steerDispatch, uncertain ? 'uncertain' : 'dispatched');
+                else scope.deliveries.delete(steerDispatch);
+                const next = effectiveSteerDispatch(scope);
+                if (next !== this.lastUserDispatch) this.recordUserDispatch(next);
+            };
+            refreshDispatch();
         }
 
         void steer.completed.then((stopReason) => {

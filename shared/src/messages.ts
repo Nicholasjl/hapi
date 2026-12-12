@@ -215,6 +215,15 @@ export function isRedundantGoalStatusEventContent(value: unknown): boolean {
     return isRedundantGoalStatusMessageText(data.message)
 }
 
+export function isPeerStatusMessage(value: unknown): boolean {
+    const record = unwrapRoleWrappedRecordEnvelope(value)
+    if (record?.role !== 'agent' && record?.role !== 'assistant') return false
+    const content = record.content
+    if (!isObject(content) || content.type !== AGENT_MESSAGE_PAYLOAD_TYPE) return false
+    const data = content.data
+    return isObject(data) && data.type === 'message' && data.source === PEER_STATUS_MESSAGE_SOURCE
+}
+
 /**
  * Best-effort plain-text extraction from a stored agent message's `content`.
  *
@@ -236,7 +245,7 @@ export function extractAssistantPlainText(content: unknown): string | null {
 
     if (content.type === 'codex') {
         const data = isObject(content.data) ? content.data : null
-        if (!data || data.type !== 'message' || data.source === PEER_STATUS_MESSAGE_SOURCE) return null
+        if (!data || data.type !== 'message') return null
         return typeof data.message === 'string' && data.message.length > 0
             ? data.message
             : null

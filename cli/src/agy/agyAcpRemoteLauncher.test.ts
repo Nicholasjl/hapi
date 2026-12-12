@@ -4684,20 +4684,25 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         }
     });
 
-    it.each(['success', 'failure'])('defers Ready when Stop interrupts wakeup cursor sync before recovery %s', async (outcome) => {
+    it.each(['sync', 'sync failure', 'Stop with recovery', 'Stop with recovery failure'])('preserves completed wakeup output and defers Ready during cursor %s', async (outcome) => {
         const brainDir = mkdtempSync(join(tmpdir(), 'hapi-agy-wakeup-sync-'));
         const logsDir = join(brainDir, 'agy-conv-new', '.system_generated', 'logs');
         mkdirSync(logsDir, { recursive: true });
         const { session, queue, client } = makeSession();
         const backend = new FakeAgyBackend();
         const replacement = new FakeAgyBackend();
-        backend.resumeSessionGate = () => new Promise<void>((_resolve, reject) => {
-            backend.onDisconnect = () => reject(new Error('connection closed'));
-        });
+        const stopped = outcome.startsWith('Stop');
+        if (stopped) {
+            backend.resumeSessionGate = () => new Promise<void>((_resolve, reject) => {
+                backend.onDisconnect = () => reject(new Error('connection closed'));
+            });
+        } else if (outcome === 'sync failure') {
+            backend.resumeError = new Error('resume rejected');
+        }
         let release!: () => void;
         const gate = new Promise<void>((resolve) => { release = resolve; });
         replacement.resumeSessionGate = () => gate;
-        if (outcome === 'failure') replacement.resumeError = new Error('resume rejected');
+        if (outcome === 'Stop with recovery failure') replacement.resumeError = new Error('resume rejected');
         const { run, launcher } = launch(session, [backend, replacement], { brainDir, reactivePollMs: 10, reactiveSettleMs: 20 });
         try {
             await vi.waitFor(() => expect(client.emitSessionReady).toHaveBeenCalledOnce());
@@ -4705,30 +4710,46 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
                 JSON.stringify({ step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'Wakeup' }),
                 JSON.stringify({
                     step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
-                    tool_calls: [{ name: 'run_command', args: { CommandLine: '"build"' } }]
+                    tool_calls: [
+                        { name: 'run_command', args: { CommandLine: '"build"' } },
+                        { name: 'run_command', args: { CommandLine: '"check"' } }
+                    ]
                 }),
                 JSON.stringify({
                     step_index: 3, source: 'MODEL', type: 'RUN_COMMAND', status: 'RUNNING',
                     content: 'Tool is running as a background task with task id: agy-conv-new/task-3'
                 }),
-                JSON.stringify({ step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Done.' })
+                JSON.stringify({
+                    step_index: 4, source: 'MODEL', type: 'RUN_COMMAND', status: 'DONE',
+                    content: 'Command exited with code 0.\nChecks passed.'
+                }),
+                JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Done.' })
             ].join('\n') + '\n');
             await vi.waitFor(() => expect(backend.resumeCalls).toEqual(['agy-conv-new']));
-            await client.rpcHandlerManager.handlers.get(RPC_METHODS.Abort)!({});
-            await vi.waitFor(() => expect(replacement.resumeCalls).toEqual(['agy-conv-new']));
-            expect(sessionEvents(client)).not.toContainEqual({ type: 'ready' });
-            expect(client.sendClaudeSessionMessage).not.toHaveBeenCalledWith(expect.objectContaining({
-                subtype: 'background_tasks_changed', tasks: expect.arrayContaining([expect.objectContaining({ description: 'build' })])
-            }));
-            expect(launcher['backgroundCommands']).toHaveLength(0);
-            release();
-            if (outcome === 'failure') {
+            if (stopped) {
+                await client.rpcHandlerManager.handlers.get(RPC_METHODS.Abort)!({});
+                await vi.waitFor(() => expect(replacement.resumeCalls).toEqual(['agy-conv-new']));
+                expect(sessionEvents(client)).not.toContainEqual({ type: 'ready' });
+                expect(client.sendClaudeSessionMessage).not.toHaveBeenCalledWith(expect.objectContaining({
+                    subtype: 'background_tasks_changed', tasks: expect.arrayContaining([expect.objectContaining({ description: 'build' })])
+                }));
+                expect(launcher['backgroundCommands']).toHaveLength(0);
+                release();
+            }
+            if (outcome === 'Stop with recovery failure') {
                 await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual(expect.objectContaining({ type: 'error' })));
                 expect(sessionEvents(client)).not.toContainEqual({ type: 'ready' });
             } else {
                 await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
                 expect(client.sendSessionEvent.mock.calls.filter(([event]) => event.type === 'ready')).toHaveLength(1);
             }
+            const messages = client.sendAgentMessage.mock.calls.map(([message]) => message);
+            const order = messages.flatMap((message) => message.type === 'message' ? [message.message]
+                : message.type === 'tool-call' ? [message.input.command] : []);
+            expect(order).toEqual(stopped ? ['check', 'Done.'] : ['build', 'check', 'Done.']);
+            expect(messages.filter((message) => message.type === 'tool-call-result' && message.callId === 'agy-wakeup-agy-conv-new-2-1'))
+                .toMatchObject([{ output: { exit_code: 0 } }]);
+            expect(launcher['backgroundCommands']).toHaveLength(stopped ? 0 : 1);
         } finally {
             release();
             queue.close();

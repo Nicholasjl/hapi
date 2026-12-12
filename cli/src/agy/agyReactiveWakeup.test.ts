@@ -4859,16 +4859,23 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
         const bgCall = (id: string, cmd: string) => ({ sessionUpdate: 'tool_call', toolCallId: id, name: 'run_command', title: cmd, status: 'in_progress', rawInput: { CommandLine: cmd } });
         const stoppedResult = { is_error: true, output: { stderr: expect.stringContaining('Antigravity stopped') } };
 
-        async function checkWakeupApproval(live: ReturnType<typeof startLive>, expected: 'review' | 'auto') {
+        async function checkWakeupApproval(live: ReturnType<typeof startLive>, expected: 'review' | 'auto' | 'grant') {
             const authorize = vi.mocked(buildHapiMcpBridge).mock.calls.at(-1)![1]!.authorizeToolCall!;
             const controller = new AbortController();
             const call = authorize('ping_peer', { message: 'old wakeup' }, { signal: controller.signal });
             const state = live.client.updateAgentState.mock.calls.reduce<{ requests?: Record<string, unknown> }>(
                 (previous, [update]) => update(previous), {}
             );
-            controller.abort();
-            expect(Object.keys(state.requests ?? {})).toEqual(expected === 'review' ? [expect.stringMatching(/^hapi-mcp-/)] : []);
-            await expect(call).resolves.toMatchObject({ approved: expected === 'auto' });
+            const requests = Object.keys(state.requests ?? {});
+            if (expected === 'grant') {
+                await live.client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission)!({
+                    id: requests[0], approved: true, decision: 'approved_for_session'
+                });
+            } else {
+                controller.abort();
+            }
+            expect(requests).toEqual(expected === 'auto' ? [] : [expect.stringMatching(/^hapi-mcp-/)]);
+            await expect(call).resolves.toMatchObject({ approved: expected !== 'review' });
         }
 
         function steerBackend(live: ReturnType<typeof startLive>) {
@@ -4967,6 +4974,82 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
                 first.resolve();
                 second.resolve();
                 gate.resolve();
+                await live.finish();
+            }
+        });
+
+        it.each([
+            ['request-review', 'missing'],
+            ['request-review', 'grant'],
+            ['always-proceed', 'missing'],
+            ['always-proceed', 'late'],
+            ['always-proceed', 'other accepted']
+        ] as const)('keeps wakeup permissions conservative for an uncertain %s steer with %s', async (permissionMode, echo) => {
+            const acp = `conv-uncertain-${permissionMode}-${echo.replace(' ', '-')}`;
+            const main = Promise.withResolvers<void>();
+            const reply = Promise.withResolvers<void>();
+            const other = Promise.withResolvers<void>();
+            const drain = Promise.withResolvers<void>();
+            const live = startLive(acp, (prompt) => {
+                if (prompt === 1) { turnRows(acp); return; }
+                return main.promise;
+            }, { reactiveToolParkMs: 40 });
+            try {
+                const prior = permissionMode === 'request-review' ? 'always-proceed' : 'request-review';
+                live.session.setPermissionMode(prior);
+                live.queue.push('first', { permissionMode: prior }, 'initial');
+                await live.ready();
+                live.session.setPermissionMode(permissionMode);
+                live.append(wakeup(2, 'timer', [{
+                    step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+                    tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 9"' } }]
+                }], false));
+                await vi.waitFor(() => expect(live.requests.filter((method) => method === 'session/prompt')).toHaveLength(2));
+                const backend = steerBackend(live);
+                const draining = vi.spyOn(backend, 'drainLateBuffers').mockImplementation(() => drain.promise);
+                const steer = live.client.rpcHandlerManager.handlers.get(RPC_METHODS.SteerQueuedMessage)!;
+                for (const [localId, response] of [['one', reply], ['two', other]] as const) {
+                    backend.transport.sendRequestWithDispatch = () => ({ dispatched: Promise.resolve(), completed: response.promise });
+                    live.queue.push(localId, { permissionMode }, localId);
+                    await expect(steer({ localId })).resolves.toEqual({ steered: true });
+                }
+                const confirm = (text: string) => live.notify({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text } });
+                if (echo === 'grant') {
+                    await checkWakeupApproval(live, 'grant');
+                    await checkWakeupApproval(live, 'auto');
+                }
+                if (echo === 'other accepted') {
+                    confirm('two');
+                    await vi.waitFor(() => expect(live.client.emitMessagesConsumed).toHaveBeenCalledWith(['two'], { steered: true }));
+                    other.resolve();
+                } else {
+                    other.reject(Object.assign(new Error('Invalid params'), { code: -32602 }));
+                }
+                reply.reject(Object.assign(new Error('quota exhausted'), { code: -32603 }));
+                await vi.waitFor(() => expect(draining).toHaveBeenCalledTimes(2));
+                if (echo !== 'grant') live.session.setPermissionMode('always-proceed');
+                await checkWakeupApproval(live, echo === 'other accepted' ? 'auto' : 'review');
+                if (echo === 'late') confirm('one');
+                drain.resolve();
+                if (echo === 'late') {
+                    await vi.waitFor(() => expect(live.client.emitMessagesConsumed).toHaveBeenCalledWith(['one'], { steered: true }));
+                } else {
+                    await vi.waitFor(() => expect(live.client.emitSteerIndeterminate).toHaveBeenCalledWith(['one']));
+                }
+                await checkWakeupApproval(live, echo === 'late' || echo === 'other accepted' ? 'auto' : 'review');
+                if (echo === 'missing' && permissionMode === 'request-review') {
+                    const retry = Promise.withResolvers<void>();
+                    backend.transport.sendRequestWithDispatch = () => ({ dispatched: Promise.resolve(), completed: retry.promise });
+                    await expect(steer({ localId: 'one' })).resolves.toEqual({ steered: true });
+                    retry.reject(Object.assign(new Error('Invalid params'), { code: -32602 }));
+                    await vi.waitFor(() => expect(draining).toHaveBeenCalledTimes(3));
+                    await checkWakeupApproval(live, 'review');
+                }
+            } finally {
+                other.resolve();
+                reply.resolve();
+                drain.resolve();
+                main.resolve();
                 await live.finish();
             }
         });

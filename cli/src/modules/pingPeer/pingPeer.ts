@@ -15,6 +15,7 @@ import {
     extractAssistantPlainText,
     getPermissionModesForFlavor,
     isObject,
+    isPeerStatusMessage,
     isSteeringSupportedForSession,
     hasActiveSteeringTurn,
     type MessageDeliveryMode,
@@ -989,6 +990,7 @@ async function fetchSessionMessages(
         if (!isObject(row)) continue
         // A future scheduled message is not part of the turn being watched.
         if (watch && row.invokedAt == null && typeof row.scheduledAt === 'number') continue
+        if (watch && isPeerStatusMessage(row.content)) continue
         const isUser = isObject(row.content) && row.content.role === 'user'
         const snippet = watch && isReadyEvent(row.content)
             ? { id: '', role: 'ready', text: '', createdAt: null }

@@ -8,6 +8,7 @@ import {
     extractUserPlainText,
     isLiveStreamSnapshot,
     hasConversationMessageContent,
+    hasUnreadMessageContent,
     extractNotifySummary,
     getAgyTaskLogId,
     getLiveReasoningStreamId,
@@ -63,6 +64,16 @@ describe('extractAssistantPlainText', () => {
             }
         }
         expect(extractAssistantPlainText(content)).toBe('Hello there.')
+    })
+
+    test('keeps a late peer status notice searchable and unread', () => {
+        const message = 'Peer accepted message msg-123.'
+        const record = {
+            role: 'agent',
+            content: { type: 'codex', data: { type: 'message', source: 'hapi-peer-status', message } }
+        }
+        expect(extractSearchableMessageText(record)).toMatchObject({ role: 'assistant', text: message })
+        expect(hasUnreadMessageContent(record)).toBe(true)
     })
 
     test('returns null for codex/tool-call (no text)', () => {
