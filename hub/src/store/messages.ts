@@ -1749,7 +1749,8 @@ export function setMessagesDeliveryState(
     db: Database,
     sessionId: string,
     localIds: string[],
-    state: SteerDeliveryState
+    state: SteerDeliveryState,
+    options?: { releaseClaim?: boolean }
 ): number {
     if (localIds.length === 0) return 0
     const placeholders = localIds.map(() => '?').join(', ')
@@ -1764,7 +1765,7 @@ export function setMessagesDeliveryState(
          WHERE session_id = ?
            AND local_id IN (${placeholders})
            AND invoked_at IS NULL
-           AND (delivery_state IN (${fromStates})${state === 'indeterminate' ? " OR delivery_state GLOB 'dispatching:*'" : ''})`
+           AND (delivery_state IN (${fromStates})${options?.releaseClaim ? " OR delivery_state GLOB 'dispatching:*'" : ''})`
     ).run(state, sessionId, ...localIds).changes
 }
 
@@ -1785,7 +1786,7 @@ export function markMessagesIndeterminate(
     sessionId: string,
     localIds: string[]
 ): number {
-    return setMessagesDeliveryState(db, sessionId, localIds, 'indeterminate')
+    return setMessagesDeliveryState(db, sessionId, localIds, 'indeterminate', { releaseClaim: true })
 }
 
 /** Settle immediate queued rows on an archived clear source without touching

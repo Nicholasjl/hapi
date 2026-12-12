@@ -200,18 +200,17 @@ describe('blocked chrome through the real socket-to-ingestion path (#1717)', () 
         })}`
     }
 
-    async function wire(tag: string) {
+    async function wire(tag: string, flavor: 'claude' | 'hermes' = 'claude') {
         const { SyncEngine } = await import('../../../sync/syncEngine')
         const { RpcRegistry } = await import('../../rpcRegistry')
         const store = new Store(':memory:')
         const io = { of: () => ({ to: () => ({ emit() {} }) }) }
         const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
-        const session = engine.getOrCreateSession(tag, { path: '/tmp', host: 'h', flavor: 'claude' }, null, 'default')
-        const stored = store.sessions.getSessionByNamespace(session.id, 'default')!
+        const session = engine.getOrCreateSession(tag, { path: '/tmp', host: 'h', flavor }, null, 'default')
         const socket = new FakeSocket()
         registerSessionHandlers(socket as unknown as CliSocketWithData, {
             store,
-            resolveSessionAccess: () => ({ ok: true, value: stored }),
+            resolveSessionAccess: () => ({ ok: true, value: store.sessions.getSessionByNamespace(session.id, 'default')! }),
             emitAccessError() {},
             onWebappEvent: (event) => engine.handleRealtimeEvent(event as SyncEvent),
             onPromptDelivered: (sid, at) => engine.clearSessionLastNotifyOnDelivery(sid, at)
@@ -239,6 +238,30 @@ describe('blocked chrome through the real socket-to-ingestion path (#1717)', () 
         })
         socket.trigger('messages-consumed', { sid, localIds: [localId] })
     }
+
+    it('orders a delayed Hermes receipt before its reply and keeps the newer blocker', async () => {
+        const { store, engine, session, socket } = await wire('hermes-receipt-order', 'hermes')
+        try {
+            Object.assign(socket, { handshake: { auth: { sessionId: session.id } } })
+            const claimId = crypto.randomUUID()
+            const localIds = ['prompt']
+            store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'hello' } }, 'prompt')
+            store.messages.reconcileHermesDispatch(session.id, localIds, 'dispatching', claimId)
+            const dispatchedBy = Date.now()
+            await Bun.sleep(10)
+            store.messages.markDispatchingMessagesIndeterminate(session.id)
+            expect(store.messages.reconcileHermesDispatch(session.id, localIds, 'dispatching', claimId).ok).toBe(true)
+            sendFooter(socket, session.id, 'blocked', Date.now())
+            expect(engine.getSession(session.id)?.lastNotify?.status).toBe('blocked')
+            socket.trigger('messages-consumed', { sid: session.id, localIds, claimId })
+            const [prompt] = store.messages.getLocalMessageStates(session.id, localIds)
+            expect(prompt?.invokedAt).toBeLessThanOrEqual(dispatchedBy)
+            expect(engine.getSession(session.id)?.lastNotify?.status).toBe('blocked')
+        } finally {
+            engine.stop()
+            store.close()
+        }
+    })
 
     it('shows a slow-clock runner blocked after the prompt that provoked it', async () => {
         // The runner is an hour behind, so its footer's author time predates

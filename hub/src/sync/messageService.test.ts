@@ -672,6 +672,22 @@ describe('MessageService.getQueuedState', () => {
 })
 
 describe('MessageService.cancelQueuedMessage race scenarios', () => {
+    it('keeps a live Hermes claim until its receipt arrives after an in-flight cancel', async () => {
+        const store = makeStore()
+        const session = store.sessions.getOrCreateSession('hermes-cancel', { flavor: 'hermes' }, null, 'default')
+        const message = store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'hello' } }, 'prompt')
+        const claimId = crypto.randomUUID()
+        const io = makeIo(ack => ack(null, [{ removed: false, inFlight: true }]))
+        const service = new MessageService(store, io, makePublisher() as unknown as EventPublisher)
+        store.messages.reconcileHermesDispatch(session.id, ['prompt'], 'dispatching', claimId)
+        expect((await service.cancelQueuedMessage(session.id, message.id)).status).toBe('busy')
+        const receipt = () => store.recordMessagesConsumed(session.id, ['prompt'], Date.now(), 'default', { claimId })
+        expect(receipt().consumed).toBe(1)
+        expect(receipt().consumed).toBe(0)
+        expect(store.messages.lookupQueuedMessage(session.id, message.id).status).toBe('invoked')
+        store.close()
+    })
+
     describe('indeterminate cancel recheck', () => {
         it('returns invoked when consumption wins during the cancel ACK wait', async () => {
             const store = makeStore()

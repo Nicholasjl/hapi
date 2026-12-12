@@ -4,7 +4,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs'
 import { dirname } from 'node:path'
 
 import { MachineStore } from './machineStore'
-import { MessageStore } from './messageStore'
+import { hermesClaimPatterns, hermesClaimTime, MessageStore } from './messageStore'
 import { addMessage } from './messages'
 import { decodeMessageContent } from './contentCodec'
 import { isUserInputMessage } from './sessionUserActivity'
@@ -182,28 +182,27 @@ export class Store {
         invokedAt: number,
         namespace: string,
         options?: { agentDelivered?: boolean; claimId?: string }
-    ): { updatedAt: number; consumed: number; localIds: string[] } {
+    ): { updatedAt: number; consumed: number; localIds: string[]; invokedAt: number } {
         return this.db.transaction(() => {
             // Which of these rows are actually the operator's prompts? Agent
             // OUTPUT also carries local ids and emits `messages-consumed`
             // (OpenCode compaction summaries via `sendAgentMessage`), and
             // counting those as a delivered reply cleared a live blocker.
             const placeholders = localIds.map(() => '?').join(', ')
-            const claimStates = options?.claimId
-                ? [`dispatching:${options.claimId}`, `indeterminate:${options.claimId}`]
-                : []
+            const claimStates = options?.claimId ? hermesClaimPatterns(options.claimId) : []
             const pending = localIds.length === 0
                 ? []
                 : this.db.prepare(
-                    `SELECT local_id, content FROM messages
+                    `SELECT local_id, content, delivery_state FROM messages
                      WHERE session_id = ? AND local_id IN (${placeholders})
-                       AND invoked_at IS NULL${claimStates.length ? ' AND delivery_state IN (?, ?)' : ''}`
-                ).all(sessionId, ...localIds, ...claimStates) as Array<{ local_id: string; content: string | Uint8Array }>
+                       AND invoked_at IS NULL${claimStates.length ? ' AND (delivery_state GLOB ? OR delivery_state GLOB ?)' : ''}`
+                ).all(sessionId, ...localIds, ...claimStates) as Array<{ local_id: string; content: string | Uint8Array; delivery_state: string }>
             const matchedIds = claimStates.length ? pending.map(row => row.local_id) : localIds
+            const deliveredAt = claimStates.length ? hermesClaimTime(pending[0]?.delivery_state) ?? invokedAt : invokedAt
             const operatorPrompts = pending.filter(
                 (row) => isUserInputMessage(decodeMessageContent(row.content))
             ).length
-            const changes = this.messages.markMessagesInvoked(sessionId, matchedIds, invokedAt, options)
+            const changes = this.messages.markMessagesInvoked(sessionId, matchedIds, deliveredAt, options)
             if (changes > 0) {
                 this.sessions.touchSessionUpdatedAt(sessionId, invokedAt, namespace)
             }
@@ -224,7 +223,8 @@ export class Store {
             return {
                 updatedAt: session.updatedAt,
                 consumed: operatorPrompts,
-                localIds: matchedIds
+                localIds: matchedIds,
+                invokedAt: deliveredAt
             }
         })()
     }

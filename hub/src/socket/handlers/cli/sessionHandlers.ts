@@ -516,7 +516,6 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         )) {
             return reply({ ok: false })
         }
-        const invokedAt = Date.now()
         // Only rows that were still uninvoked count as newly delivered. A
         // replayed acknowledgement after the turn already finished blocked,
         // and one naming unknown local ids, consume nothing — clearing on
@@ -526,7 +525,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             consumedResult = store.recordMessagesConsumed(
                 data.sid,
                 localIds,
-                invokedAt,
+                Date.now(),
                 sessionAccess.value.namespace,
                 // Persist the disposition, not just the live decision below:
                 // the backfill, rewind and merge paths re-derive "was this
@@ -541,6 +540,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         }
         reply({ ok: true })
         if (!consumedResult.localIds.length) return
+        const { invokedAt } = consumedResult
 
         try {
             onSessionActivity?.(data.sid, consumedResult.updatedAt)
@@ -581,6 +581,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         }
 
         if (consumedResult.consumed > 0
+            && (data.claimId === undefined || (sessionAccess.value.lastNotifyReceivedAt ?? 0) < invokedAt)
             && data.clearQueuedThinkingGrace !== true
             && data.maintenance !== true) {
             try {
