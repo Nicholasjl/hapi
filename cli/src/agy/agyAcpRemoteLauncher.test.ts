@@ -310,6 +310,10 @@ class FakeAgyBackend {
 }
 
 const REVIEW: AgyMode = { permissionMode: 'request-review' };
+const pendingAnswerRefusal = () => Object.assign(
+    new Error("Can't add this prompt to session: the running prompt is waiting for a permission or question answer"),
+    { code: -32603 }
+);
 
 function makeClient() {
     const handlers = new Map<string, (payload?: unknown) => Promise<unknown>>();
@@ -1215,12 +1219,15 @@ describe('AgyAcpRemoteLauncher', () => {
         expect(sessionEvents(client)).not.toContainEqual({ type: 'abort-restore', text: 'after the crash' });
     });
 
-    it('does not restore a prompt that already produced output', async () => {
+    it.each([
+        ['plain error', new Error('quota exhausted')],
+        ['RPC error', Object.assign(new Error('quota exhausted'), { code: -32603 })]
+    ] as const)('keeps a prompt out of the composer when output precedes the %s', async (_kind, error) => {
         const { session, queue, client } = makeSession();
         const backend = new FakeAgyBackend();
         backend.promptScripts.push(async (onUpdate) => {
             onUpdate({ type: 'tool_call', id: 't1', name: 'run_command', input: {}, status: 'in_progress' });
-            throw new Error('quota exhausted');
+            throw error;
         });
         queue.push('hello', REVIEW, 'a');
         queue.close();
@@ -1752,18 +1759,13 @@ describe('AgyAcpRemoteLauncher delivery and recovery', () => {
         return { session, queue, client, run, created, release: () => release() };
     }
 
-    const rejected = () => Object.assign(
-        new Error("Can't add this prompt to session: the running prompt is waiting for a permission or question answer"),
-        { code: -32603 }
-    );
-
     it('keeps a rejected steer queued and runs it next', async () => {
         const backend = new FakeAgyBackend();
         const { queue, client, run, release } = await heldTurn(backend);
         queue.push('also lint', REVIEW, 'steer-1');
         expect(await steerRpc(client)({ localId: 'steer-1' })).toEqual({ steered: true });
 
-        backend.steerCompletions[0]!.reject(rejected());
+        backend.steerCompletions[0]!.reject(pendingAnswerRefusal());
         await vi.waitFor(() => expect(queue.size()).toBe(1));
         expect(client.emitMessagesConsumed).not.toHaveBeenCalledWith(['steer-1'], { steered: true });
 
@@ -1793,7 +1795,7 @@ describe('AgyAcpRemoteLauncher delivery and recovery', () => {
         backend.echo!('run the tests and then lint');
         expect(client.emitMessagesConsumed).not.toHaveBeenCalledWith(['steer-1'], { steered: true });
 
-        backend.steerCompletions[0]!.reject(rejected());
+        backend.steerCompletions[0]!.reject(pendingAnswerRefusal());
         await vi.waitFor(() => expect(queue.size()).toBe(1));
         release();
         await vi.waitFor(() => expect(backend.prompts).toHaveLength(2));
@@ -1836,7 +1838,7 @@ describe('AgyAcpRemoteLauncher delivery and recovery', () => {
         await vi.waitFor(() => expect(backend.prompts).toHaveLength(1));
         queue.push('also lint', REVIEW, 'steer-1');
         expect(await steerRpc(client)({ localId: 'steer-1' })).toEqual({ steered: true });
-        backend.steerCompletions[0]!.reject(rejected());
+        backend.steerCompletions[0]!.reject(pendingAnswerRefusal());
         await vi.waitFor(() => expect(queue.size()).toBe(1));
 
         await abortRpc(client)();
@@ -4051,7 +4053,7 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         const { session, queue, client } = makeSession();
         const backend = new FakeAgyBackend();
         backend.promptScripts.push(async () => {}, async () => {
-            throw Object.assign(new Error('Prompt rejected'), { code: -32603 });
+            throw pendingAnswerRefusal();
         });
         const { run } = launch(session, [backend]);
         try {

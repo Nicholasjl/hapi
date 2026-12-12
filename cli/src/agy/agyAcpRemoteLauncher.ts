@@ -272,7 +272,9 @@ class AgyAcpRetirementError extends Error {}
 class AgyAcpSignedInAfterStartError extends Error {}
 
 function isExplicitPromptRejection(error: unknown): boolean {
-    return !isAcpIndeterminateError(error) && error instanceof Error && 'code' in error && typeof error.code === 'number';
+    if (isAcpIndeterminateError(error) || !(error instanceof Error) || !('code' in error)) return false;
+    return error.code === -32602 || (error.code === -32603
+        && error.message.endsWith('the running prompt is waiting for a permission or question answer'));
 }
 
 /** Hashes turn settings used for steer compatibility, ignoring per-message attachments. */
@@ -2334,13 +2336,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (this.turn === turn) turn.answeredSteers.push({ accept, hold: markIndeterminate });
             else accept();
         }, (error) => {
-            if (isAcpIndeterminateError(error)) {
-                if (this.turn === turn) this.backendLost = true;
-                markIndeterminate();
+            if (isExplicitPromptRejection(error)) {
+                void restoreQueued();
                 return;
             }
-            // An explicit JSON-RPC error: agy never took the message.
-            void restoreQueued();
+            if (isAcpIndeterminateError(error) && this.turn === turn) this.backendLost = true;
+            markIndeterminate();
         });
         return { steered: true };
     }

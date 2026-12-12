@@ -4871,12 +4871,41 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
             await expect(call).resolves.toMatchObject({ approved: expected === 'auto' });
         }
 
-        it('restores wakeup permissions before draining a rejected ACP prompt and returns the draft despite wakeup output', async () => {
+        function steerBackend(live: ReturnType<typeof startLive>) {
+            return live.backend as unknown as {
+                drainLateBuffers: () => Promise<void>;
+                transport: { sendRequestWithDispatch: () => { dispatched: Promise<void>; completed: Promise<unknown> } };
+            };
+        }
+
+        it.each(['request-review', 'always-proceed'] as const)('retains the started %s dispatch after an RPC execution failure', async (permissionMode) => {
+            const acp = `conv-started-${permissionMode}`;
+            const live = startLive(acp, (prompt, notify) => {
+                if (prompt === 1) { turnRows(acp); return; }
+                notify(bgCall('started', 'sleep 1'));
+                throw Object.assign(new Error('quota exhausted'), { code: -32603 });
+            });
+            try {
+                const prior = permissionMode === 'request-review' ? 'always-proceed' : 'request-review';
+                live.queue.push('first', { permissionMode: prior }, 'first');
+                await live.ready();
+                live.client.sendSessionEvent.mockClear();
+                live.queue.push('started', { permissionMode }, 'second');
+                await live.ready();
+                expect(live.client.sendSessionEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }));
+                expect(live.client.sendSessionEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'abort-restore' }));
+                await checkWakeupApproval(live, permissionMode === 'always-proceed' ? 'auto' : 'review');
+            } finally {
+                await live.finish();
+            }
+        });
+
+        it('restores wakeup permissions and the refused draft despite late output while an answer is pending', async () => {
             const acp = 'conv-rejected-drain';
             const gate = Promise.withResolvers<void>();
             const live = startLive(acp, (prompt) => {
                 if (prompt === 1) { turnRows(acp); return; }
-                throw Object.assign(new Error('Prompt rejected'), { code: -32603 });
+                throw Object.assign(new Error("Can't add this prompt to session: the running prompt is waiting for a permission or question answer"), { code: -32603 });
             });
             try {
                 live.queue.push('first', { permissionMode: 'request-review' }, 'first');
@@ -4920,10 +4949,7 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
                     tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 9"' } }]
                 }], false));
                 await vi.waitFor(() => expect(live.requests.filter((method) => method === 'session/prompt')).toHaveLength(2));
-                const backend = live.backend as unknown as {
-                    drainLateBuffers: () => Promise<void>;
-                    transport: { sendRequestWithDispatch: () => { dispatched: Promise<void>; completed: Promise<unknown> } };
-                };
+                const backend = steerBackend(live);
                 const draining = vi.spyOn(backend, 'drainLateBuffers').mockImplementation(() => gate.promise);
                 const steer = live.client.rpcHandlerManager.handlers.get(RPC_METHODS.SteerQueuedMessage)!;
                 for (const [localId, reply] of [['one', first], ['two', second]] as const) {
@@ -4941,6 +4967,49 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
                 first.resolve();
                 second.resolve();
                 gate.resolve();
+                await live.finish();
+            }
+        });
+
+        it.each(['early', 'late', 'missing'] as const)('never replays a failed steer when its echo is %s', async (echo) => {
+            const main = Promise.withResolvers<void>();
+            const reply = Promise.withResolvers<void>();
+            const drain = Promise.withResolvers<void>();
+            const live = startLive(`conv-steer-error-${echo}`, () => main.promise);
+            try {
+                const mode = { permissionMode: 'always-proceed' } as const;
+                live.queue.push('first', mode, 'first');
+                await vi.waitFor(() => expect(live.requests).toContain('session/prompt'));
+                const backend = steerBackend(live);
+                backend.transport.sendRequestWithDispatch = () => ({ dispatched: Promise.resolve(), completed: reply.promise });
+                const draining = vi.spyOn(backend, 'drainLateBuffers').mockImplementationOnce(() => drain.promise);
+                live.queue.push('follow up', mode, 'follow');
+                const steer = live.client.rpcHandlerManager.handlers.get(RPC_METHODS.SteerQueuedMessage)!;
+                await expect(steer({ localId: 'follow' })).resolves.toEqual({ steered: true });
+                const confirm = () => live.notify({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'follow up' } });
+                if (echo === 'early') {
+                    confirm();
+                    await vi.waitFor(() => expect(live.client.emitMessagesConsumed).toHaveBeenCalledWith(['follow'], { steered: true }));
+                }
+                reply.reject(Object.assign(new Error('quota exhausted'), { code: -32603 }));
+                await vi.waitFor(() => expect(draining).toHaveBeenCalledOnce());
+                if (echo === 'late') confirm();
+                drain.resolve();
+                main.resolve();
+                await live.ready();
+                expect(live.requests.filter((method) => method === 'session/prompt')).toHaveLength(1);
+                expect(live.client.setSteerDeliveryState).not.toHaveBeenCalledWith(['follow'], 'queued');
+                if (echo === 'missing') {
+                    expect(live.client.emitSteerIndeterminate).toHaveBeenCalledWith(['follow']);
+                    expect(live.client.emitMessagesConsumed).not.toHaveBeenCalledWith(['follow'], { steered: true });
+                } else {
+                    expect(live.client.emitSteerIndeterminate).not.toHaveBeenCalled();
+                    expect(live.client.emitMessagesConsumed).toHaveBeenCalledWith(['follow'], { steered: true });
+                }
+            } finally {
+                reply.resolve();
+                drain.resolve();
+                main.resolve();
                 await live.finish();
             }
         });
