@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import type { ApiClient } from '@/api/client'
 import type { Session } from '@/types/api'
 import { I18nProvider } from '@/lib/i18n-context'
+import { clearMessageWindow, ingestIncomingMessages } from '@/lib/message-window-store'
 import { ToastProvider } from '@/lib/toast-context'
 import { getNextModelForFlavor } from './AssistantChat/modelOptions'
 import { SessionChat } from './SessionChat'
@@ -137,8 +138,21 @@ function capturedProps(): { onModelChange?: unknown; onEffortChange?: unknown; o
 describe('SessionChat locally driven model and effort controls', () => {
     afterEach(() => {
         cleanup()
+        clearMessageWindow('ses-mc')
         captured.props = null
         hermesCatalog.mockReset()
+    })
+
+    it('keeps a claimed Hermes model switch pending between turns', () => {
+        const session = makeSession({ flavor: 'hermes' })
+        ingestIncomingMessages(session.id, [{
+            id: 'server', seq: 1, localId: 'switch', createdAt: 1, invokedAt: null,
+            content: { role: 'user', content: { type: 'text', text: '/model new' } },
+            deliveryState: 'indeterminate', deliveryPending: true
+        }])
+        renderChat(session)
+        expect(screen.getByText('Waiting for agent confirmation')).toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Retry uncertain delivery' })).toBeNull()
     })
 
     it('disables the Hermes model shortcut until the catalog is available', () => {

@@ -2623,7 +2623,7 @@ function SessionChatInner(props: SessionChatProps) {
                                     // Restore the schedule so the clock button re-activates
                                     updatePendingSchedule(restored)
                                 }}
-                                deliveryActive={props.session.active && props.session.thinking}
+                                deliveryActive={props.session.active && (props.session.thinking || agentFlavor === 'hermes')}
                                 canSteer={props.session.active && props.session.thinking
                                     && hasActiveSteeringTurn(props.session)
                                     && !controlledByUser}

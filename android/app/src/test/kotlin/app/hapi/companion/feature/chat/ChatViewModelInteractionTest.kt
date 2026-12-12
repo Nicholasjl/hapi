@@ -1168,7 +1168,7 @@ class ChatViewModelInteractionTest {
         harness.viewModel.start()
         testScheduler.runCurrent()
         val window = harness.window()
-        window.ingestSseMessages(listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv-1", "l-1", "hello"))))
+        window.ingestSseMessages(listOf(app.hapi.protocol.window.WindowMessage(queuedServerRow("srv-1", "l-1", "/model new"))))
         val pendingEvent = """{"type":"messages-indeterminate","sessionId":"$IX_SESSION","localIds":["l-1"],"dispatching":true}"""
         window.onMessageEvent(SyncEvents.parse(pendingEvent))
         window.updateStatus("l-1", MessageStatus.Queued)
@@ -1177,6 +1177,9 @@ class ChatViewModelInteractionTest {
         assertFalse(pending.indeterminate)
         assertFalse(pending.canAct)
         assertFalse(pending.canSteer)
+        harness.sessionStore.setDetail(detail(flavor = "hermes", thinking = false))
+        testScheduler.runCurrent()
+        assertEquals(pending, harness.viewModel.queuedRows.value.single())
         window.onMessageEvent(SyncEvents.parse("""{"type":"messages-indeterminate","sessionId":"$IX_SESSION","localIds":["l-1"]}"""))
         testScheduler.runCurrent()
         val unknown = harness.viewModel.queuedRows.value.single()

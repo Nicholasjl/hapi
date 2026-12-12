@@ -2505,11 +2505,12 @@ class ChatViewModel(
             compareBy<WindowMessage> { it.wire.scheduledAt != null }
                 .thenBy { it.wire.scheduledAt ?: it.createdAt },
         )
+        val deliveryActive = session.active && (session.thinking || currentFlavor() == "hermes")
         return sorted.map { row ->
             val preview = queuedPreview(row)
             val hasServerEcho = row.localId == null || row.id != row.localId
             val dispatching = row.status == MessageStatus.Dispatching
-            val pending = dispatching && session.active && session.thinking
+            val pending = dispatching && deliveryActive
             val indeterminate = row.status == MessageStatus.Indeterminate || (dispatching && !pending)
             val canAct = hasServerEcho && !opPending && !pending
             QueuedRowUi(

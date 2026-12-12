@@ -700,9 +700,10 @@ public final class ChatInteractor {
             if lhsKey != rhsKey { return lhsKey < rhsKey }
             return lhs.offset < rhs.offset
         }.map(\.element)
+        let deliveryActive = session.active && (session.thinking || currentFlavor() == "hermes")
         return sorted.map { row in
             let preview = Self.queuedPreview(row)
-            let pending = row.status == .dispatching && session.active && session.thinking
+            let pending = row.status == .dispatching && deliveryActive
             let indeterminate = row.status == .indeterminate || (row.status == .dispatching && !pending)
             let canAct = Self.hasServerEcho(row) && !queuedOpPending && !pending
             return QueuedMessageRow(

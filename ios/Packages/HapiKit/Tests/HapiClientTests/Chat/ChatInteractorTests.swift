@@ -810,10 +810,11 @@ struct ChatInteractorTests {
         #expect(harness.interactor.directSendLocalIds.isEmpty)
     }
 
-    @Test func hermesOffersRetryOnlyAfterLiveDeliveryBecomesUnknown() async throws {
-        let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "hermes", thinking: true), activate: false)
+    @Test(arguments: [true, false])
+    func hermesOffersRetryOnlyAfterLiveDeliveryBecomesUnknown(thinking: Bool) async throws {
+        let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "hermes", thinking: thinking), activate: false)
         let window = await harness.window()
-        await window.ingestSSEMessages([WindowMessage(wire: queuedServerRow(id: "srv-1", localId: "l-1", text: "hello"))])
+        await window.ingestSSEMessages([WindowMessage(wire: queuedServerRow(id: "srv-1", localId: "l-1", text: "/model new"))])
         await harness.performer.gate("POST", pathSuffix: "/messages/queued-state")
         harness.interactor.activate()
         #expect(await eventually { await harness.performer.count("POST", pathSuffix: "/messages/queued-state") == 1 })
