@@ -8,6 +8,7 @@ import { hashObject } from '@/utils/deterministicJson';
 import type { ApiSessionClient } from '@/api/apiSession';
 import type { AgentMessage, PermissionRequest, PromptContent } from '@/agent/types';
 import { AcpSdkBackend } from '@/agent/backends/acp';
+import { ACP_INDETERMINATE_SYMBOL } from '@/agent/backends/acp/AcpStdioTransport';
 import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
 import { RPC_METHODS } from '@hapi/protocol';
 import { AgySession } from './session';
@@ -4850,7 +4851,7 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
             const ready = () => vi.waitFor(() => expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }));
             const bgEntries = () => (launcher as unknown as { backgroundCommands: Array<{ callId: string; taskId?: string; synthetic?: boolean }> }).backgroundCommands;
             const finish = async () => { queue.close(); await run; Object.assign(ctor, saved); };
-            return { notify, append, texts, ready, bgEntries, finish, session, queue, client, requests, get backend() { return backend; } };
+            return { notify, append, texts, ready, bgEntries, finish, session, queue, client, requests, launcher, get backend() { return backend; } };
         }
         const turnRows = (acp: string) => writeTranscript(tempBrainDir, acp, [
             { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'start' },
@@ -4885,10 +4886,16 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
             };
         }
 
-        it.each(['request-review', 'always-proceed'] as const)('retains the started %s dispatch after an RPC execution failure', async (permissionMode) => {
-            const acp = `conv-started-${permissionMode}`;
+        it.each([
+            ['request-review', false, 'review'],
+            ['request-review', true, 'review'],
+            ['always-proceed', false, 'review'],
+            ['always-proceed', true, 'auto']
+        ] as const)('keeps the draft consumed after tool output and an RPC error under %s with echo=%s, requiring %s', async (permissionMode, echo, expected) => {
+            const acp = `conv-started-${permissionMode}-${echo}`;
             const live = startLive(acp, (prompt, notify) => {
                 if (prompt === 1) { turnRows(acp); return; }
+                if (echo) notify({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'started' } });
                 notify(bgCall('started', 'sleep 1'));
                 throw Object.assign(new Error('quota exhausted'), { code: -32603 });
             });
@@ -4901,8 +4908,79 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
                 await live.ready();
                 expect(live.client.sendSessionEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }));
                 expect(live.client.sendSessionEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'abort-restore' }));
-                await checkWakeupApproval(live, permissionMode === 'always-proceed' ? 'auto' : 'review');
+                expect(live.requests.filter((method) => method === 'session/prompt')).toHaveLength(2);
+                await checkWakeupApproval(live, expected);
             } finally {
+                await live.finish();
+            }
+        });
+
+        it.each(['sent', 'unsent'] as const)('preserves a wakeup approval through a pending foreground write that ends %s', async (outcome) => {
+            const acp = `conv-writing-${outcome}`;
+            const write = Promise.withResolvers<void>();
+            const controller = new AbortController();
+            const live = startLive(acp, () => { turnRows(acp); });
+            try {
+                live.queue.push('first', { permissionMode: 'request-review' }, 'first');
+                await live.ready();
+                live.client.sendSessionEvent.mockClear();
+                const authorize = vi.mocked(buildHapiMcpBridge).mock.calls.at(-1)![1]!.authorizeToolCall!;
+                const pending = Promise.resolve(authorize('ping_peer', { message: 'earlier wakeup' }, { signal: controller.signal }));
+                const settled = vi.fn();
+                void pending.then(settled);
+                const send = vi.fn(() => ({ dispatched: write.promise, completed: Promise.resolve({ stopReason: 'end_turn' }) }));
+                steerBackend(live).transport.sendRequestWithDispatch = send;
+                live.queue.push('second', { permissionMode: 'always-proceed' }, 'second');
+                await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+                expect(settled).not.toHaveBeenCalled();
+                if (outcome === 'sent') write.resolve();
+                else write.reject(new Error('not written'));
+                await live.ready();
+                if (outcome === 'unsent') {
+                    expect(settled).not.toHaveBeenCalled();
+                    controller.abort();
+                }
+                await expect(pending).resolves.toMatchObject({ approved: false });
+                await checkWakeupApproval(live, outcome === 'sent' ? 'auto' : 'review');
+            } finally {
+                controller.abort();
+                write.resolve();
+                await live.finish();
+            }
+        });
+
+        it.each(['missing', 'old output', 'late echo'] as const)('guards an unconfirmed foreground failure with %s through the output drain', async (evidence) => {
+            const acp = `conv-uncertain-user-${evidence.replace(' ', '-')}`;
+            const drain = Promise.withResolvers<void>();
+            const live = startLive(acp, (prompt) => {
+                if (prompt === 1) { turnRows(acp); return; }
+                if (prompt === 2) throw Object.assign(new Error('quota exhausted'), { code: -32603 });
+            });
+            try {
+                live.queue.push('first', { permissionMode: 'request-review' }, 'first');
+                await live.ready();
+                live.client.sendSessionEvent.mockClear();
+                const draining = vi.spyOn(steerBackend(live), 'drainLateBuffers').mockImplementationOnce(() => drain.promise);
+                live.queue.push('second', { permissionMode: 'always-proceed' }, 'second');
+                await vi.waitFor(() => expect(draining).toHaveBeenCalledOnce());
+                await checkWakeupApproval(live, 'review');
+                if (evidence === 'late echo') {
+                    live.notify({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'second' } });
+                } else if (evidence === 'old output') {
+                    live.notify(bgCall('old-wakeup', 'sleep 1'));
+                }
+                drain.resolve();
+                await live.ready();
+                await checkWakeupApproval(live, evidence === 'late echo' ? 'auto' : 'review');
+                if (evidence !== 'missing') {
+                    expect(live.client.sendSessionEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'abort-restore' }));
+                }
+                live.client.sendSessionEvent.mockClear();
+                live.queue.push('third', { permissionMode: 'always-proceed' }, 'third');
+                await live.ready();
+                await checkWakeupApproval(live, 'auto');
+            } finally {
+                drain.resolve();
                 await live.finish();
             }
         });
@@ -4937,6 +5015,62 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
             }
         });
 
+        async function beginWakeupSteers(live: ReturnType<typeof startLive>, acp: string, permissionMode: 'request-review' | 'always-proceed') {
+            const prior = permissionMode === 'request-review' ? 'always-proceed' : 'request-review';
+            live.session.setPermissionMode(prior);
+            live.queue.push('first', { permissionMode: prior }, 'initial');
+            await live.ready();
+            live.session.setPermissionMode(permissionMode);
+            live.append(wakeup(2, 'timer', [{
+                step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+                tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 9"' } }]
+            }], false));
+            await vi.waitFor(() => expect(live.requests.filter((method) => method === 'session/prompt')).toHaveLength(2));
+            return live.client.rpcHandlerManager.handlers.get(RPC_METHODS.SteerQueuedMessage)!;
+        }
+
+        it.each(['foreground', 'steer'] as const)('invalidates the bridge and preserves review on an unconfirmed %s write', async (kind) => {
+            const acp = `conv-uncertain-write-${kind}`;
+            const main = Promise.withResolvers<void>();
+            const write = Promise.withResolvers<void>();
+            const live = startLive(acp, (prompt) => {
+                if (prompt === 1) { turnRows(acp); return; }
+                return main.promise;
+            }, { reactiveToolParkMs: 40 });
+            try {
+                const steer = kind === 'steer' ? await beginWakeupSteers(live, acp, 'request-review') : null;
+                if (!steer) {
+                    live.queue.push('first', { permissionMode: 'always-proceed' }, 'initial');
+                    await live.ready();
+                    live.session.setPermissionMode('request-review');
+                }
+                const bridge = vi.mocked(buildHapiMcpBridge).mock.calls.at(-1)![1]!;
+                const error = Object.assign(new Error('dispatch timed out'), { [ACP_INDETERMINATE_SYMBOL]: true });
+                const backend = steerBackend(live);
+                const draining = vi.spyOn(backend, 'drainLateBuffers').mockImplementation(() => main.promise);
+                const send = vi.fn(() => ({ dispatched: write.promise, completed: write.promise }));
+                backend.transport.sendRequestWithDispatch = send;
+                live.queue.push('restricted', { permissionMode: 'request-review' }, 'restricted');
+                const steering = steer?.({ localId: 'restricted' });
+                await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+                live.session.setPermissionMode('always-proceed');
+                await checkWakeupApproval(live, 'review');
+                write.reject(error);
+                if (steering) {
+                    await expect(steering).resolves.toMatchObject({ steered: false });
+                    expect(live.client.emitSteerIndeterminate).toHaveBeenCalledWith(['restricted']);
+                }
+                await vi.waitFor(() => expect(draining).toHaveBeenCalledOnce());
+                await expect(bridge.authorizeToolCall!('ping_peer', { message: 'late call' }, {}))
+                    .resolves.toMatchObject({ approved: false, reason: 'Antigravity bridge stopped' });
+                expect(live.launcher['bridgePolicy']().autoApprove).toBe(false);
+            } finally {
+                write.resolve();
+                main.resolve();
+                await live.finish();
+            }
+        });
+
         it('restores wakeup permissions before draining the last rejected ACP steer while preserving another active steer', async () => {
             const acp = 'conv-rejected-steers';
             const gate = Promise.withResolvers<void>();
@@ -4947,18 +5081,9 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
                 return gate.promise;
             }, { reactiveToolParkMs: 40 });
             try {
-                live.session.setPermissionMode('request-review');
-                live.queue.push('first', { permissionMode: 'request-review' }, 'initial');
-                await live.ready();
-                live.session.setPermissionMode('always-proceed');
-                live.append(wakeup(2, 'timer', [{
-                    step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
-                    tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 9"' } }]
-                }], false));
-                await vi.waitFor(() => expect(live.requests.filter((method) => method === 'session/prompt')).toHaveLength(2));
+                const steer = await beginWakeupSteers(live, acp, 'always-proceed');
                 const backend = steerBackend(live);
                 const draining = vi.spyOn(backend, 'drainLateBuffers').mockImplementation(() => gate.promise);
-                const steer = live.client.rpcHandlerManager.handlers.get(RPC_METHODS.SteerQueuedMessage)!;
                 for (const [localId, reply] of [['one', first], ['two', second]] as const) {
                     backend.transport.sendRequestWithDispatch = () => ({ dispatched: Promise.resolve(), completed: reply.promise });
                     live.queue.push(localId, { permissionMode: 'always-proceed' }, localId);
@@ -4995,19 +5120,9 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
                 return main.promise;
             }, { reactiveToolParkMs: 40 });
             try {
-                const prior = permissionMode === 'request-review' ? 'always-proceed' : 'request-review';
-                live.session.setPermissionMode(prior);
-                live.queue.push('first', { permissionMode: prior }, 'initial');
-                await live.ready();
-                live.session.setPermissionMode(permissionMode);
-                live.append(wakeup(2, 'timer', [{
-                    step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
-                    tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 9"' } }]
-                }], false));
-                await vi.waitFor(() => expect(live.requests.filter((method) => method === 'session/prompt')).toHaveLength(2));
+                const steer = await beginWakeupSteers(live, acp, permissionMode);
                 const backend = steerBackend(live);
                 const draining = vi.spyOn(backend, 'drainLateBuffers').mockImplementation(() => drain.promise);
-                const steer = live.client.rpcHandlerManager.handlers.get(RPC_METHODS.SteerQueuedMessage)!;
                 for (const [localId, response] of [['one', reply], ['two', other]] as const) {
                     backend.transport.sendRequestWithDispatch = () => ({ dispatched: Promise.resolve(), completed: response.promise });
                     live.queue.push(localId, { permissionMode }, localId);

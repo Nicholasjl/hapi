@@ -1288,7 +1288,7 @@ describe('AgyAcpRemoteLauncher Stop', () => {
         await run;
     });
 
-    it('restores a prompt that Stop cancelled before agy answered anything', async () => {
+    it.each(['cancelled', 'error'] as const)('restores a prompt that Stop cancelled before agy answered anything (%s)', async (result) => {
         const { session, queue, client } = makeSession();
         const backend = new FakeAgyBackend();
         let cancelled!: () => void;
@@ -1298,6 +1298,7 @@ describe('AgyAcpRemoteLauncher Stop', () => {
             // `cancelled` result rather than an error.
             backend.echo!('build it');
             await new Promise<void>((resolve) => { cancelled = resolve; });
+            if (result === 'error') throw new Error('Prompt interrupted');
             onUpdate({ type: 'turn_complete', stopReason: 'cancelled' });
         });
         queue.push('build it', REVIEW, 'a');

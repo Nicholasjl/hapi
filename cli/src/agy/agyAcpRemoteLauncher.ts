@@ -301,20 +301,22 @@ type AgyUserDispatch = {
     uncertain?: boolean;
 };
 
-type AgySteerScope = {
+type AgyDispatchState = 'writing' | 'dispatched' | 'uncertain';
+
+type AgyDispatchScope = {
     previous: AgyUserDispatch | null;
     current: AgyUserDispatch;
     uncertain: AgyUserDispatch;
-    deliveries: Map<AgyUserDispatch, 'dispatched' | 'uncertain'>;
+    deliveries: Map<AgyUserDispatch, AgyDispatchState>;
 };
 
-function effectiveSteerDispatch(scope: AgySteerScope): AgyUserDispatch | null {
-    if (scope.deliveries.size === 0) return scope.previous;
-    if (!scope.previous?.uncertain && scope.previous?.permissionMode === scope.current.permissionMode) return scope.current;
-    for (const delivery of scope.deliveries.values()) {
-        if (delivery === 'dispatched') return scope.current;
-    }
-    return scope.uncertain;
+function effectiveUserDispatch(scope: AgyDispatchScope, purpose: 'preemption' | 'approval'): AgyUserDispatch | null {
+    const states = new Set(scope.deliveries.values());
+    if (states.has('dispatched')) return scope.current;
+    const pendingWrite = purpose === 'approval' && states.has('writing');
+    if (!states.has('uncertain') && !pendingWrite) return scope.previous;
+    return !scope.previous?.uncertain && scope.previous?.permissionMode === scope.current.permissionMode
+        ? scope.current : scope.uncertain;
 }
 
 type AgyTurn = {
@@ -322,7 +324,7 @@ type AgyTurn = {
     deliveryIndeterminate: boolean;
     modeHash: string;
     steerConfigKey: string;
-    steerDispatch?: AgySteerScope;
+    dispatchScope?: AgyDispatchScope;
     aborted: boolean;
     stopReason: string | null;
     sentAt: number | null;
@@ -370,7 +372,7 @@ type AgyTurn = {
     answerMain: () => void;
     steerAnswers: Set<Promise<void>>;
     // agy echoes the prompt first, and that echo may contain a steer's text.
-    promptEcho: { text: string; echo: string; done: boolean };
+    promptEcho: { text: string; echo: string; done: boolean; confirm?: () => void };
     unechoedSteers: Array<{ text: string; echo: string; accept: () => void }>;
     // Steers agy answered without an echo; settled when the turn ends.
     answeredSteers: Array<{ accept: () => void; hold: () => void }>;
@@ -1035,18 +1037,44 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         };
     }
 
-    private recordUserDispatch(dispatch: AgyUserDispatch | null): void {
+    private updateUserDispatch(turn: AgyTurn, attempt: AgyUserDispatch, state: AgyDispatchState | 'rejected'): void {
+        if (this.turn !== turn) return;
+        if (state === 'rejected' && !turn.dispatchScope?.deliveries.has(attempt)) return;
+        const scope = turn.dispatchScope ??= {
+            previous: this.lastUserDispatch,
+            current: attempt,
+            uncertain: {
+                ...attempt,
+                permissionMode: attempt.permissionMode === 'always-proceed'
+                    ? this.lastUserDispatch?.permissionMode ?? 'request-review' : attempt.permissionMode,
+                uncertain: true
+            },
+            deliveries: new Map<AgyUserDispatch, AgyDispatchState>()
+        };
+        if (state === 'rejected') scope.deliveries.delete(attempt);
+        else scope.deliveries.set(attempt, state);
+        const dispatch = effectiveUserDispatch(scope, 'preemption');
+        if (scope.deliveries.size === 0) turn.dispatchScope = undefined;
+        if (this.lastUserDispatch === dispatch) return;
         this.dispatchRevision++;
         this.lastUserDispatch = dispatch;
         this.permissionHandler?.cancelBridgeApprovals('Prompt preempted wakeup');
     }
 
+    private invalidateLostTransport(backend: AcpSdkBackend, error: unknown): void {
+        if (this.backend !== backend || !isAcpIndeterminateError(error)) return;
+        this.backendLost = true;
+        this.stopMcpBridge();
+    }
+
     private bridgePolicy(): { autoApprove: boolean; grantScope: string } {
         const live = (this.session.getPermissionMode() as PermissionMode | undefined) ?? 'request-review';
-        if (this.lastUserDispatch?.uncertain) {
+        const scope = this.turn?.dispatchScope;
+        const dispatch = scope ? effectiveUserDispatch(scope, 'approval') : this.lastUserDispatch;
+        if (dispatch?.uncertain) {
             return { autoApprove: false, grantScope: `uncertain-${this.dispatchRevision}:${live}` };
         }
-        const dispatched = this.lastUserDispatch?.permissionMode;
+        const dispatched = dispatch?.permissionMode;
         return {
             autoApprove: live === 'always-proceed' && dispatched === 'always-proceed',
             grantScope: `${dispatched ?? 'undispatched'}:${live}`
@@ -1739,7 +1767,6 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         let deferred = false;
         const swarmBoardCommand = !internalWakeup ? parseAgySwarmBoardCommand(message) : null;
         const session = this.session;
-        const previousDispatch = this.lastUserDispatch;
         const userDispatch = internalWakeup ? null : {
             permissionMode: mode.permissionMode,
             sessionModeAtTurnStart: session.getPermissionMode() as PermissionMode | undefined
@@ -1922,6 +1949,11 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             }
             session.client.updateAgentState((state) => ({ ...state, steeringActive: true }));
             let promptRejected = false;
+            if (userDispatch) {
+                turn.promptEcho.confirm = () => {
+                    if (!promptRejected && turn.sentAt !== null) this.updateUserDispatch(turn, userDispatch, 'dispatched');
+                };
+            }
             try {
                 const sent = await backend.prompt(acpSessionId, prompt, (update) => this.handleTurnUpdate(turn, update), {
                     ...(live ? { beforeHandlerSwap: () => turn.aborted || this.discardingStoppedStarts
@@ -1931,6 +1963,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                         deferred = wakeupProgressed();
                         if (deferred) return false;
                         beginWindow();
+                        if (userDispatch) this.updateUserDispatch(turn, userDispatch, 'writing');
                         return true;
                     },
                     timing: {
@@ -1942,16 +1975,17 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                             // an echo or first output leaves the message stuck
                             // in `Queued` while the model is thinking.
                             if (!turn.aborted) {
-                                if (userDispatch) this.recordUserDispatch(userDispatch);
+                                if (userDispatch) this.updateUserDispatch(turn, userDispatch, 'dispatched');
                                 turn.acknowledge();
                             }
                         },
                         onRejected: (error) => {
-                            if (!userDispatch || !isExplicitPromptRejection(error)) return;
-                            promptRejected = true;
-                            if (this.lastUserDispatch === userDispatch) {
-                                this.recordUserDispatch(previousDispatch);
-                            }
+                            this.invalidateLostTransport(backend, error);
+                            if (!userDispatch) return;
+                            promptRejected = isExplicitPromptRejection(error)
+                                || (turn.sentAt === null && !isAcpIndeterminateError(error));
+                            if (promptRejected) this.updateUserDispatch(turn, userDispatch, 'rejected');
+                            else if (!turn.promptEcho.done) this.updateUserDispatch(turn, userDispatch, 'uncertain');
                         },
                         onAnswered: () => {
                             turn.answeredAt = Date.now();
@@ -1966,6 +2000,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 }
                 // agy answers a cancel with a normal `cancelled` result; with no
                 // output yet, the prompt goes back to the composer.
+                if (turn.stopReason === 'cancelled' && userDispatch && !turn.promptEcho.done) {
+                    this.updateUserDispatch(turn, userDispatch, 'uncertain');
+                }
                 if (turn.stopReason === 'cancelled' && !turn.sawActivity && turn.steersTaken === 0) {
                     restoreIfUserTurn();
                 } else {
@@ -1975,12 +2012,13 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 logger.warn('[agy-acp] prompt failed', error);
                 if (isAcpIndeterminateError(error)) {
                     turn.deliveryIndeterminate = true;
-                    this.backendLost = true;
+                    this.invalidateLostTransport(backend, error);
                 }
                 if (!turn.aborted) {
                     this.reportTurnError(`Antigravity prompt failed: ${errorMessage(error)}`);
                 }
-                if (promptRejected || (!turn.sawActivity && turn.steersTaken === 0)) restoreIfUserTurn();
+                const unanswered = !turn.sawActivity && turn.steersTaken === 0;
+                if (promptRejected || (unanswered && (turn.aborted || !turn.promptEcho.done))) restoreIfUserTurn();
                 else turn.acknowledge();
             }
             // A steer makes agy answer the request it interrupts right away
@@ -2214,12 +2252,15 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         let resolved = false;
         let steerCounted = false;
         let forgetEcho = () => {};
-        let uncertain = false;
-        let refreshDispatch = () => {};
+        const steerDispatch = {
+            permissionMode: taken.item.mode.permissionMode,
+            sessionModeAtTurnStart: session.getPermissionMode() as PermissionMode | undefined
+        };
+        let failed = false;
         const noteUncertain = () => {
             if (resolved) return;
-            uncertain = true;
-            refreshDispatch();
+            failed = true;
+            this.updateUserDispatch(turn, steerDispatch, 'uncertain');
         };
         const markIndeterminate = () => {
             if (resolved) return;
@@ -2234,10 +2275,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (resolved) return;
             resolved = true;
             forgetEcho();
+            this.updateUserDispatch(turn, steerDispatch, 'rejected');
             if (steerCounted) {
                 steerCounted = false;
                 turn.steersTaken -= 1;
-                refreshDispatch();
             }
             if (!taken.originIndeterminate
                 && !await session.client.setSteerDeliveryState([localId], 'queued')) {
@@ -2285,10 +2326,6 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             return { steered: false, error: 'Antigravity is waiting for your approval or answer; respond to it, then steer' };
         }
 
-        const steerDispatch = {
-            permissionMode: taken.item.mode.permissionMode,
-            sessionModeAtTurnStart: session.getPermissionMode() as PermissionMode | undefined
-        };
         let steer: ReturnType<AcpSdkBackend['beginSoftSteerPrompt']>;
         try {
             steer = backend.beginSoftSteerPrompt(
@@ -2296,6 +2333,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 steerPrompt,
                 {
                     onRejected: (error) => {
+                        this.invalidateLostTransport(backend, error);
                         if (isExplicitPromptRejection(error)) void restoreQueued();
                         else noteUncertain();
                     },
@@ -2309,6 +2347,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             );
         } catch (error) {
             if (isAcpIndeterminateError(error)) {
+                this.invalidateLostTransport(backend, error);
                 markIndeterminate();
                 return { steered: false, error: 'Steer outcome is being reconciled' };
             }
@@ -2322,6 +2361,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         turn.steers.push(settled);
         turn.steersTaken += 1;
         steerCounted = true;
+        this.updateUserDispatch(turn, steerDispatch, 'writing');
         turn.steerAnswers.add(steer.answered);
         void steer.answered.then(() => {
             turn.steerAnswers.delete(steer.answered);
@@ -2336,8 +2376,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (resolved) return;
             resolved = true;
             forgetEcho();
-            uncertain = false;
-            refreshDispatch();
+            this.updateUserDispatch(turn, steerDispatch, 'dispatched');
             session.queue.commitReservation(taken);
             this.messageBuffer.addMessage(taken.item.message, 'user');
             session.client.emitMessagesConsumed([localId], { steered: true });
@@ -2352,6 +2391,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             await steer.dispatched;
         } catch (error) {
             if (isAcpIndeterminateError(error)) {
+                this.invalidateLostTransport(backend, error);
                 markIndeterminate();
                 return { steered: false, error: 'Steer outcome is being reconciled' };
             }
@@ -2359,26 +2399,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             return { steered: false, error: 'Failed to steer into the active turn' };
         }
 
-        if (steerCounted && turn.internalWakeup && this.turn === turn && this.backend === backend && !turn.aborted && !this.backendLost && !this.shouldExit) {
-            const scope = turn.steerDispatch ??= {
-                previous: this.lastUserDispatch,
-                current: steerDispatch,
-                uncertain: {
-                    ...steerDispatch,
-                    permissionMode: steerDispatch.permissionMode === 'always-proceed'
-                        ? this.lastUserDispatch?.permissionMode ?? 'request-review' : steerDispatch.permissionMode,
-                    uncertain: true
-                },
-                deliveries: new Map<AgyUserDispatch, 'dispatched' | 'uncertain'>()
-            };
-            refreshDispatch = () => {
-                if (this.turn !== turn) return;
-                if (steerCounted) scope.deliveries.set(steerDispatch, uncertain ? 'uncertain' : 'dispatched');
-                else scope.deliveries.delete(steerDispatch);
-                const next = effectiveSteerDispatch(scope);
-                if (next !== this.lastUserDispatch) this.recordUserDispatch(next);
-            };
-            refreshDispatch();
+        if (!failed && !resolved && this.backend === backend && !turn.aborted && !this.backendLost && !this.shouldExit) {
+            this.updateUserDispatch(turn, steerDispatch, 'dispatched');
         }
 
         void steer.completed.then((stopReason) => {
@@ -2399,7 +2421,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 void restoreQueued();
                 return;
             }
-            if (isAcpIndeterminateError(error) && this.turn === turn) this.backendLost = true;
+            this.invalidateLostTransport(backend, error);
             markIndeterminate();
         });
         return { steered: true };
@@ -2418,6 +2440,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (echoed && prompt.text.startsWith(echoed)) {
                 prompt.echo = echoed;
                 prompt.done = echoed === prompt.text;
+                if (prompt.done) prompt.confirm?.();
                 return;
             }
         }

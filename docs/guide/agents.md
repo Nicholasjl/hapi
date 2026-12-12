@@ -483,6 +483,12 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   user message and the live session. A user message sent with **Steer** during
   a background wakeup counts once dispatched. If agy rejects it and HAPI
   puts it back in the queue, the previous permission mode applies again.
+  While a message is being written, HAPI keeps existing approvals open.
+  If the old and new modes differ, new sensitive calls require approval
+  during the write. The same restriction applies if a prompt or **Steer**
+  fails and HAPI cannot tell which mode is active. HAPI keeps asking until
+  it can confirm delivery or dispatches another user message. It never
+  automatically resends a message that may have reached agy.
   When HAPI starts up and resumes a conversation, sensitive calls require
   approval until HAPI sends the first user message. Session approvals
   apply only to the same tool and pair of modes,
