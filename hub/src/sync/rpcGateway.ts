@@ -2,6 +2,12 @@ import { randomUUID } from 'node:crypto'
 import type { AgentFlavor, CodexCollaborationMode, CopilotAgentMode, PermissionMode } from '@hapi/protocol/types'
 import { DEFAULT_RPC_TIMEOUT_MS, getSessionStopPreparationMethod, PERMISSION_REQUEST_NOT_FOUND_MESSAGE, RPC_METHODS, type SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
 import {
+    AI_SEARCH_DEFAULT_TIMEOUT_MS,
+    RunAiSearchPromptResponseSchema,
+    type RunAiSearchPromptRequest,
+    type RunAiSearchPromptResponse
+} from '@hapi/protocol'
+import {
     UsageQueryResultSchema,
     UsageQuerySettingsResponseSchema,
     type UsageQueryAgent,
@@ -73,7 +79,7 @@ import type {
     WorkspaceGitDiffFileRequest,
     WorkspaceRipgrepRequest
 } from '@hapi/protocol/apiTypes'
-import type { Server } from 'socket.io'
+import type { Server, Socket } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
 
 const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
@@ -435,6 +441,26 @@ export class RpcGateway {
     async getAgentAvailability(machineId: string): Promise<AgentAvailabilityResponse> {
         const result = await this.machineRpc(machineId, RPC_METHODS.AgentAvailability, {})
         return AgentAvailabilityResponseSchema.parse(result)
+    }
+
+    async runAiSearchPrompt(
+        namespace: string,
+        machineId: string,
+        request: RunAiSearchPromptRequest,
+        timeoutMs: number = AI_SEARCH_DEFAULT_TIMEOUT_MS + 5_000,
+        signal?: AbortSignal
+    ): Promise<RunAiSearchPromptResponse> {
+        const result = await this.rpcCall(
+            `${machineId}:${RPC_METHODS.RunAiSearchPrompt}`,
+            request,
+            timeoutMs,
+            signal,
+            // Any CLI socket can register any method name, and the prompt holds
+            // session history, so only this namespace's own runner may get it.
+            (socket) => socket.data.namespace === namespace
+                && socket.handshake.auth?.machineId === machineId
+        )
+        return RunAiSearchPromptResponseSchema.parse(result)
     }
 
     async getUsageQuerySettings(machineId: string, agent: UsageQueryAgent): Promise<RpcUsageQuerySettingsResponse> {
@@ -872,8 +898,12 @@ export class RpcGateway {
         return await this.machineRpc(machineId, RPC_METHODS.ListAgyModels, params, MODEL_LIST_RPC_TIMEOUT_MS) as RpcListAgyModelsResponse
     }
 
-    async listPiModelsForMachine(machineId: string): Promise<RpcListPiModelsResponse> {
-        return await this.machineRpc(machineId, RPC_METHODS.ListPiModelsForMachine, {}, MODEL_LIST_RPC_TIMEOUT_MS) as RpcListPiModelsResponse
+    async listPiModelsForMachine(
+        machineId: string,
+        options: { isolated?: boolean } = {}
+    ): Promise<RpcListPiModelsResponse> {
+        const request = options.isolated ? { isolated: true } : {}
+        return await this.machineRpc(machineId, RPC_METHODS.ListPiModelsForMachine, request, MODEL_LIST_RPC_TIMEOUT_MS) as RpcListPiModelsResponse
     }
 
     async listPiModelsForSession(sessionId: string): Promise<RpcListPiModelsResponse> {
@@ -904,7 +934,7 @@ export class RpcGateway {
         return await this.rpcCall(`${machineId}:${method}`, params, timeoutMs, signal)
     }
 
-    private async rpcCall(method: string, params: unknown, timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS, signal?: AbortSignal): Promise<unknown> {
+    private async rpcCall(method: string, params: unknown, timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS, signal?: AbortSignal, isAllowedTarget?: (socket: Socket) => boolean): Promise<unknown> {
         const socketId = this.rpcRegistry.getSocketIdForMethod(method)
         if (!socketId) {
             throw new RpcTargetMissingError(method, 'handler-not-registered')
@@ -913,6 +943,9 @@ export class RpcGateway {
         const socket = this.io.of('/cli').sockets.get(socketId)
         if (!socket) {
             throw new RpcTargetMissingError(method, 'socket-disconnected')
+        }
+        if (isAllowedTarget && !isAllowedTarget(socket)) {
+            throw new RpcTargetMissingError(method, 'handler-not-registered')
         }
 
         if (signal?.aborted) {

@@ -7889,6 +7889,16 @@ export class SyncEngine {
         return await this.rpcGateway.getAgentAvailability(machineId)
     }
 
+    async runAiSearchPrompt(
+        namespace: string,
+        machineId: string,
+        request: Parameters<RpcGateway['runAiSearchPrompt']>[2],
+        timeoutMs?: number,
+        signal?: AbortSignal
+    ): ReturnType<RpcGateway['runAiSearchPrompt']> {
+        return await this.rpcGateway.runAiSearchPrompt(namespace, machineId, request, timeoutMs, signal)
+    }
+
     async getUsageQuerySettings(machineId: string, agent: UsageQueryAgent): Promise<UsageQuerySettingsResponse> {
         return await this.rpcGateway.getUsageQuerySettings(machineId, agent)
     }
@@ -8069,10 +8079,13 @@ export class SyncEngine {
         ) as RpcListAgyModelsResponse
     }
 
-    async listPiModelsForMachine(machineId: string): Promise<RpcListPiModelsResponse> {
+    async listPiModelsForMachine(
+        machineId: string,
+        options: { isolated?: boolean } = {}
+    ): Promise<RpcListPiModelsResponse> {
         return await this.modelListCache.get(
-            `${machineId}|pi-models`,
-            () => this.rpcGateway.listPiModelsForMachine(machineId),
+            `${machineId}|pi-models${options.isolated ? '|isolated' : ''}`,
+            () => this.rpcGateway.listPiModelsForMachine(machineId, options),
             SyncEngine.modelListCacheable
         ) as RpcListPiModelsResponse
     }
