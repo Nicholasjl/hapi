@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import {
+    CliImportedMessageMetaSchema,
     CodexImportedMessageSchema,
     CodexLocalSessionSummarySchema,
     CodexLocalSessionWithMessagesSchema,
@@ -41,12 +42,13 @@ export const HARD_LOCAL_TRANSCRIPT_MAX_RESPONSE_BYTES = 40 * 1024 * 1024
  *  head+tail truncated at ingest — a single file read or build log can otherwise
  *  persist megabytes that no client ever renders in full. */
 export const TRUNCATE_STRING_LIMIT = 64 * 1024
+export const TRUNCATE_MARKER = '[hapi: truncated '
 const TRUNCATE_HEAD = 48 * 1024
 const TRUNCATE_TAIL = 12 * 1024
 
 function truncateOversizedString(value: string): string {
     const removed = value.length - TRUNCATE_HEAD - TRUNCATE_TAIL
-    return `${value.slice(0, TRUNCATE_HEAD)}\n…[hapi: truncated ${removed} chars]…\n${value.slice(value.length - TRUNCATE_TAIL)}`
+    return `${value.slice(0, TRUNCATE_HEAD)}\n…${TRUNCATE_MARKER}${removed} chars]…\n${value.slice(value.length - TRUNCATE_TAIL)}`
 }
 
 function truncateOversizedDeep(value: unknown): unknown {
@@ -98,7 +100,7 @@ export const LocalImportedMessageContentSchema = z.union([
     z.object({
         role: z.literal('agent'),
         content: z.object({ type: z.literal('output'), data: z.unknown() }),
-        meta: z.object({ sentFrom: z.literal('cli') })
+        meta: CliImportedMessageMetaSchema
     })
 ])
 

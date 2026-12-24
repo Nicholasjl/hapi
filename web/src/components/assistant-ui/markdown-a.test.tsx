@@ -264,6 +264,7 @@ describe('MarkdownRenderer end-to-end local file:/// links', () => {
         expect(href.searchParams.get('path')).toBe(encodeBase64('/sessions/part.3mf'))
         expect(screen.queryByRole('link', { name: 'outside' })).toBeNull()
     })
+
     it('routes slash-prefixed Windows artifact paths within the workspace and rejects outside paths', () => {
         render(
             <I18nProvider>
@@ -320,15 +321,18 @@ describe('MarkdownRenderer end-to-end local file:/// links', () => {
         expect(screen.getByText('outside')).toBeTruthy()
     })
 
-    it('preserves #, ?, and % in POSIX file:/// links through MarkdownRenderer to FilePathAnchor', () => {
+    it('preserves #, ?, %, and encoded colons in POSIX file:/// links through MarkdownRenderer to FilePathAnchor', () => {
         render(
             <I18nProvider>
-                <HappyChatProvider value={chatContext({ metadata: { path: '/home/ada/coding/hapi', host: 'linux' } })}>
+                <HappyChatProvider value={chatContext({ metadata: { path: '/workspace', host: 'linux' } })}>
                     <MarkdownRenderer
                         content={
-                            '[hash](file:///home/ada/coding/hapi/docs/report%23draft.md) '
-                            + '[query](file:///home/ada/coding/hapi/docs/report%3Fdraft.md) '
-                            + '[pct](file:///home/ada/coding/hapi/docs/report%25draft.md)'
+                            '[hash](file:///workspace/docs/report%23draft.md) '
+                            + '[query](file:///workspace/docs/report%3Fdraft.md) '
+                            + '[pct](file:///workspace/docs/report%25draft.md) '
+                            + '[colon](file:///workspace/notes.md%3A12) '
+                            + '[line](file:///workspace/notes.md:12) '
+                            + '[both](file:///workspace/notes.md%3A12:4)'
                         }
                     />
                 </HappyChatProvider>
@@ -336,9 +340,12 @@ describe('MarkdownRenderer end-to-end local file:/// links', () => {
         )
 
         const expectedPaths = [
-            ['hash', '/home/ada/coding/hapi/docs/report#draft.md'],
-            ['query', '/home/ada/coding/hapi/docs/report?draft.md'],
-            ['pct', '/home/ada/coding/hapi/docs/report%draft.md'],
+            ['hash', '/workspace/docs/report#draft.md'],
+            ['query', '/workspace/docs/report?draft.md'],
+            ['pct', '/workspace/docs/report%draft.md'],
+            ['colon', '/workspace/notes.md:12'],
+            ['line', '/workspace/notes.md'],
+            ['both', '/workspace/notes.md:12'],
         ] as const
 
         for (const [name, expectedPath] of expectedPaths) {
@@ -380,6 +387,113 @@ describe('MarkdownRenderer end-to-end local file:/// links', () => {
             expect(href.pathname).toBe('/sessions/session-1/file')
             expect(href.searchParams.get('path')).toBe(encodeBase64(expectedPath))
         }
+    })
+
+    it('keeps bare file:/// autolinks working with CJK punctuation and wrapping emphasis', () => {
+        render(
+            <I18nProvider>
+                <HappyChatProvider value={chatContext({ metadata: { path: '/workspace', host: 'linux' } })}>
+                    <MarkdownRenderer
+                        content={'See file:///workspace/docs/a.md。and **file:///workspace/notes.md%3A12**（说明）'}
+                    />
+                </HappyChatProvider>
+            </I18nProvider>
+        )
+
+        const plainLink = screen.getByRole('link', { name: 'file:///workspace/docs/a.md' })
+        const plainHref = new URL(plainLink.getAttribute('href')!, 'https://hapi.example')
+        expect(plainHref.pathname).toBe('/sessions/session-1/file')
+        expect(plainHref.searchParams.get('path')).toBe(encodeBase64('/workspace/docs/a.md'))
+
+        const boldLink = screen.getByRole('link', { name: 'file:///workspace/notes.md%3A12' })
+        const boldHref = new URL(boldLink.getAttribute('href')!, 'https://hapi.example')
+        expect(boldHref.pathname).toBe('/sessions/session-1/file')
+        expect(boldHref.searchParams.get('path')).toBe(encodeBase64('/workspace/notes.md:12'))
+        expect(boldLink.closest('strong')).not.toBeNull()
+    })
+
+    it('routes reference-style POSIX file:/// links to FilePathAnchor and keeps out-of-workspace links inert', () => {
+        render(
+            <I18nProvider>
+                <HappyChatProvider value={chatContext({ metadata: { path: '/workspace', host: 'linux' } })}>
+                    <MarkdownRenderer
+                        content={
+                            '[Report][r] and [Outside][o] and [Docs][d]\n\n'
+                            + '[r]: file:///workspace/report.md\n'
+                            + '[o]: file:///etc/passwd.sh\n'
+                            + '[d]: https://example.com/docs'
+                        }
+                    />
+                </HappyChatProvider>
+            </I18nProvider>
+        )
+
+        const reportLink = screen.getByRole('link', { name: 'Report' })
+        const reportHref = new URL(reportLink.getAttribute('href')!, 'https://hapi.example')
+        expect(reportHref.pathname).toBe('/sessions/session-1/file')
+        expect(reportHref.searchParams.get('path')).toBe(encodeBase64('/workspace/report.md'))
+
+        expect(screen.queryByRole('link', { name: 'Outside' })).toBeNull()
+        expect(screen.getByText('Outside')).toBeTruthy()
+
+        const docsLink = screen.getByRole('link', { name: 'Docs' })
+        expect(docsLink.getAttribute('href')).toBe('https://example.com/docs')
+    })
+
+    it('routes reference-style Windows file:/// links to FilePathAnchor and keeps out-of-workspace links inert', () => {
+        render(
+            <I18nProvider>
+                <HappyChatProvider value={chatContext({ metadata: { path: 'D:\\3d', host: 'win' } })}>
+                    <MarkdownRenderer
+                        content={
+                            '[Result][r] and [Outside][o]\n\n'
+                            + '[r]: file:///D:/3d/result.json\n'
+                            + '[o]: file:///C:/Windows/win.ini'
+                        }
+                    />
+                </HappyChatProvider>
+            </I18nProvider>
+        )
+
+        const resultLink = screen.getByRole('link', { name: 'Result' })
+        const resultHref = new URL(resultLink.getAttribute('href')!, 'https://hapi.example')
+        expect(resultHref.pathname).toBe('/sessions/session-1/file')
+        expect(resultHref.searchParams.get('path')).toBe(encodeBase64('D:/3d/result.json'))
+
+        expect(screen.queryByRole('link', { name: 'Outside' })).toBeNull()
+        expect(screen.getByText('Outside')).toBeTruthy()
+    })
+
+    it('preserves leading slash for drive-like paths in POSIX workspaces such as /D:/reports', () => {
+        render(
+            <I18nProvider>
+                <HappyChatProvider value={chatContext({ metadata: { path: '/D:/reports', host: 'linux' } })}>
+                    <MarkdownRenderer
+                        content={
+                            '[Report](/D:/reports/report.md) '
+                            + '[Uri](file:///D:/reports/report.md) '
+                            + '[Ref][r] '
+                            + '[Outside](/D:/other/report.md)\n\n'
+                            + '[r]: file:///D:/reports/summary.md'
+                        }
+                    />
+                </HappyChatProvider>
+            </I18nProvider>
+        )
+
+        for (const [name, expectedPath] of [
+            ['Report', '/D:/reports/report.md'],
+            ['Uri', '/D:/reports/report.md'],
+            ['Ref', '/D:/reports/summary.md'],
+        ] as const) {
+            const link = screen.getByRole('link', { name })
+            const href = new URL(link.getAttribute('href')!, 'https://hapi.example')
+            expect(href.pathname).toBe('/sessions/session-1/file')
+            expect(href.searchParams.get('path')).toBe(encodeBase64(expectedPath))
+        }
+
+        expect(screen.queryByRole('link', { name: 'Outside' })).toBeNull()
+        expect(screen.getByText('Outside')).toBeTruthy()
     })
 })
 

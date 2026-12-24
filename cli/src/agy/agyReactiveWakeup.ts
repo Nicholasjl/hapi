@@ -172,19 +172,82 @@ const JSONL_CACHE_LIMIT = 8;
 const JSONL_HEAD_CHECK_BYTES = 128;
 const jsonlFileCache = new Map<string, JsonlCacheEntry>();
 
-function parseJsonlChunk(raw: string, out: AgyTranscriptStep[]): void {
+function isOptionalString(value: unknown): boolean {
+    return value === undefined || typeof value === 'string';
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidFreshAgyStep(step: Record<string, unknown>): boolean {
+    if (
+        !isOptionalString(step.source)
+        || !isOptionalString(step.type)
+        || !isOptionalString(step.status)
+        || !isOptionalString(step.created_at)
+    ) {
+        return false;
+    }
+    if (
+        step.truncated_fields !== undefined
+        && (!Array.isArray(step.truncated_fields) || !step.truncated_fields.every((field) => typeof field === 'string'))
+    ) {
+        return false;
+    }
+    if (step.type === 'USER_INPUT' && step.source !== 'SYSTEM') {
+        return isOptionalString(step.content);
+    }
+    if (step.source === 'SYSTEM' && step.type === 'SYSTEM_MESSAGE') {
+        return isOptionalString(step.content);
+    }
+    if (step.source === 'MODEL' && step.type === 'PLANNER_RESPONSE') {
+        if (!isOptionalString(step.thinking) || !isOptionalString(step.content)) {
+            return false;
+        }
+        if (step.tool_calls !== undefined) {
+            if (!Array.isArray(step.tool_calls)) return false;
+            for (const call of step.tool_calls) {
+                if (!isPlainRecord(call)) return false;
+                if (typeof call.name !== 'string' || call.name.trim().length === 0) return false;
+                if (call.args !== undefined && !isPlainRecord(call.args)) return false;
+            }
+        }
+        return true;
+    }
+    if (step.source === 'MODEL') {
+        return isOptionalString(step.content);
+    }
+    return true;
+}
+
+function parseJsonlChunk(
+    raw: string,
+    out: AgyTranscriptStep[],
+    mode: 'incremental' | 'fresh' = 'incremental'
+): boolean {
+    let malformedRow = false;
     for (const line of raw.split('\n')) {
         const trimmed = line.trim();
         if (!trimmed) continue;
         try {
-            const parsed = JSON.parse(trimmed) as Partial<AgyTranscriptStep>;
-            if (parsed && typeof parsed === 'object' && typeof parsed.step_index === 'number') {
-                out.push(parsed as AgyTranscriptStep);
+            const parsed = JSON.parse(trimmed) as unknown;
+            if (
+                isPlainRecord(parsed)
+                && typeof parsed.step_index === 'number'
+                && Number.isInteger(parsed.step_index)
+                && parsed.step_index >= 0
+                && (mode !== 'fresh' || isValidFreshAgyStep(parsed))
+            ) {
+                out.push(parsed as unknown as AgyTranscriptStep);
+            } else {
+                malformedRow = true;
             }
         } catch {
-            // Ignore malformed lines.
+            malformedRow = true;
         }
     }
+    return malformedRow;
 }
 
 /**
@@ -195,29 +258,29 @@ function parseJsonlChunk(raw: string, out: AgyTranscriptStep[]): void {
 function readCompleteJsonlSteps(
     filePath: string,
     mode: 'incremental' | 'fresh' = 'incremental'
-): { steps: AgyTranscriptStep[]; incompleteTail: boolean } {
+): { steps: AgyTranscriptStep[]; incompleteTail: boolean; malformedRow: boolean } {
     let stat: ReturnType<typeof statSync>;
     try {
         stat = statSync(filePath);
     } catch {
         jsonlFileCache.delete(filePath);
-        return { steps: [], incompleteTail: false };
+        return { steps: [], incompleteTail: false, malformedRow: false };
     }
     if (stat.size === 0) {
         jsonlFileCache.delete(filePath);
-        return { steps: [], incompleteTail: false };
+        return { steps: [], incompleteTail: false, malformedRow: false };
     }
 
     const cached = mode === 'fresh' ? undefined : jsonlFileCache.get(filePath);
     if (cached && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
-        return { steps: cached.steps, incompleteTail: cached.parsedOffset < cached.size };
+        return { steps: cached.steps, incompleteTail: cached.parsedOffset < cached.size, malformedRow: false };
     }
 
     let fd: number;
     try {
         fd = openSync(filePath, 'r');
     } catch {
-        return { steps: cached?.steps ?? [], incompleteTail: true };
+        return { steps: cached?.steps ?? [], incompleteTail: true, malformedRow: false };
     }
 
     try {
@@ -233,6 +296,7 @@ function readCompleteJsonlSteps(
         const remaining = stat.size - startOffset;
 
         let parsedOffset = startOffset;
+        let malformedRow = false;
         if (remaining > 0) {
             const tailBuf = Buffer.allocUnsafe(remaining);
             const bytesRead = readSync(fd, tailBuf, 0, remaining, startOffset);
@@ -241,13 +305,13 @@ function readCompleteJsonlSteps(
                 const lastNewline = slice.lastIndexOf(0x0a);
                 if (lastNewline >= 0) {
                     const completeBytes = slice.subarray(0, lastNewline);
-                    parseJsonlChunk(completeBytes.toString('utf8'), steps);
+                    malformedRow = parseJsonlChunk(completeBytes.toString('utf8'), steps, mode);
                     parsedOffset = startOffset + lastNewline + 1;
                 }
             }
         }
 
-        const snapshot = { steps, incompleteTail: parsedOffset < stat.size };
+        const snapshot = { steps, incompleteTail: parsedOffset < stat.size, malformedRow };
         if (mode === 'fresh') return snapshot;
 
         let head = canAppend && cached ? cached.head : Buffer.alloc(0);
@@ -303,6 +367,7 @@ export function readAgyTranscriptStepsAfter(
 export function readAgyTranscriptForImport(brainDir: string, sessionId: string): {
     steps: AgyTranscriptStep[];
     incompleteTail: boolean;
+    malformedRow: boolean;
 } {
     return readTranscriptSnapshot(brainDir, sessionId, -1, 'fresh');
 }
@@ -312,27 +377,116 @@ function readTranscriptSnapshot(
     sessionId: string,
     afterStepIndex: number,
     mode: 'incremental' | 'fresh'
-): { steps: AgyTranscriptStep[]; incompleteTail: boolean } {
+): { steps: AgyTranscriptStep[]; incompleteTail: boolean; malformedRow: boolean } {
     const paths = agyTranscriptPaths(brainDir, sessionId);
-    if (!paths) return { steps: [], incompleteTail: false };
+    if (!paths) return { steps: [], incompleteTail: false, malformedRow: false };
     const compact = readCompleteJsonlSteps(paths.compactPath, mode);
     const compactSteps = compact.steps.filter((step) => step.step_index > afterStepIndex);
-    const snapshot = { steps: compactSteps, incompleteTail: compact.incompleteTail };
+    const snapshot = {
+        steps: compactSteps,
+        incompleteTail: compact.incompleteTail,
+        malformedRow: compact.malformedRow
+    };
 
     const needsFull = compactSteps.some(
         (step) => Array.isArray(step.truncated_fields) && step.truncated_fields.length > 0
     );
     if (!needsFull) return snapshot;
 
-    const { steps: fullSteps } = readCompleteJsonlSteps(paths.fullPath, mode);
-    if (fullSteps.length === 0) return snapshot;
+    const full = readCompleteJsonlSteps(paths.fullPath, mode);
+    if (full.steps.length === 0) {
+        return {
+            ...snapshot,
+            incompleteTail: snapshot.incompleteTail || full.incompleteTail,
+            malformedRow: snapshot.malformedRow || full.malformedRow
+        };
+    }
     const fullByIndex = new Map<number, AgyTranscriptStep>();
-    for (const step of fullSteps) {
+    for (const step of full.steps) {
         if (step.step_index > afterStepIndex) {
             fullByIndex.set(step.step_index, step);
         }
     }
-    return { ...snapshot, steps: compactSteps.map((step) => fullByIndex.get(step.step_index) ?? step) };
+    return {
+        steps: compactSteps.map((step) => fullByIndex.get(step.step_index) ?? step),
+        incompleteTail: snapshot.incompleteTail || full.incompleteTail,
+        malformedRow: snapshot.malformedRow || full.malformedRow
+    };
+}
+
+/**
+ * Reconstructs background `run_command` entries still awaiting completion at
+ * the end of `steps`, using the deterministic `agy-wakeup-<sessionId>-<step>-<callIdx>`
+ * IDs stored on imported tool cards so later `SYSTEM_MESSAGE` completions update them.
+ */
+export function collectOpenAgyImportedBackgroundCommands(
+    sessionId: string,
+    steps: AgyTranscriptStep[]
+): AgyOpenBackgroundCommand[] {
+    const openBackgroundCommands: AgyOpenBackgroundCommand[] = [];
+    const pendingCalls: Array<{
+        callId: string;
+        call: AgyTranscriptToolCall;
+        nativeArgs: Record<string, unknown>;
+        commandLine?: string;
+    }> = [];
+
+    for (const step of steps) {
+        if (step.type === 'USER_INPUT' && step.source !== 'SYSTEM') {
+            pendingCalls.length = 0;
+            continue;
+        }
+        if (step.source === 'SYSTEM' && step.type === 'SYSTEM_MESSAGE') {
+            convertAgyReactiveSteps(sessionId, [step], openBackgroundCommands);
+            continue;
+        }
+        if (step.source === 'MODEL' && step.type === 'PLANNER_RESPONSE') {
+            pendingCalls.length = 0;
+            const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+            for (let callIdx = 0; callIdx < toolCalls.length; callIdx += 1) {
+                const call = toolCalls[callIdx]!;
+                const decodedArgs = decodeAgyTranscriptArgs(call.args);
+                const cmd = typeof decodedArgs.CommandLine === 'string'
+                    ? decodedArgs.CommandLine
+                    : (typeof decodedArgs.command === 'string' ? decodedArgs.command : undefined);
+                pendingCalls.push({
+                    callId: `agy-wakeup-${sessionId}-${step.step_index}-${callIdx}`,
+                    call,
+                    nativeArgs: decodedArgs,
+                    ...(cmd ? { commandLine: cmd } : {})
+                });
+            }
+            continue;
+        }
+        if (step.source === 'MODEL') {
+            const pending = pendingCalls.shift();
+            if (!pending) continue;
+            if (killedTaskFromToolCall(pending.call, step)) {
+                consumeKilledAgyBackgroundCommand(pending.call, step, openBackgroundCommands);
+                continue;
+            }
+            if (pending.call.name !== 'run_command' || isAgyStepContentTruncated(step)) continue;
+            const raw = stripAgyStepTimestamps(step.content ?? '');
+            const backgroundTaskId = extractAgyBackgroundTaskId(raw);
+            if (
+                step.status === 'RUNNING'
+                || (step.status === 'DONE' && backgroundTaskId && !raw.startsWith('Command exited with code '))
+            ) {
+                if (!backgroundTaskId || !openBackgroundCommands.some((entry) => entry.taskId === backgroundTaskId)) {
+                    openBackgroundCommands.push({
+                        callId: pending.callId,
+                        stepIndex: step.step_index,
+                        synthetic: true,
+                        nativeArgs: pending.nativeArgs,
+                        ...(backgroundTaskId ? { taskId: backgroundTaskId } : {}),
+                        ...(pending.commandLine ? { commandLine: pending.commandLine } : {})
+                    });
+                }
+            }
+        }
+    }
+
+    return openBackgroundCommands;
 }
 
 function isOutsideWorkspace(filePath: unknown, workspacePath: string): boolean {
@@ -593,6 +747,26 @@ export function agyTerminalPlannerEndIndex(steps: AgyTranscriptStep[], index: nu
     const { actionSteps, nextIndex } = collectPlannerActionSteps(steps, index, calls.length);
     return actionSteps.length === calls.length && calls.every((call, i) => isCompletedOrBackgroundedBatchAction(call, actionSteps[i]!))
         ? nextIndex : null;
+}
+
+/**
+ * If `call` + `action` represent a successful `manage_task(Action="kill")` for
+ * an open background command, removes and returns that entry.
+ */
+export function consumeKilledAgyBackgroundCommand(
+    call: AgyTranscriptToolCall,
+    action: AgyTranscriptStep | undefined,
+    openBackgroundCommands: AgyOpenBackgroundCommand[]
+): AgyOpenBackgroundCommand | null {
+    const killedTaskId = killedTaskFromToolCall(call, action);
+    if (!killedTaskId) return null;
+    const killIdx = openBackgroundCommands.findIndex(
+        (entry) =>
+            entry.callId === killedTaskId
+            || (entry.taskId !== undefined && matchesBackgroundTaskId(killedTaskId, entry.taskId))
+    );
+    if (killIdx < 0) return null;
+    return openBackgroundCommands.splice(killIdx, 1)[0]!;
 }
 
 /** Extracts `TaskId` values from completed `manage_task(Action="kill")` calls in `steps`. */
@@ -1494,17 +1668,9 @@ export function convertAgyReactiveSteps(
             const call = toolCalls[callIdx]!;
             const action = actionSteps[callIdx];
             const decodedArgs = decodeAgyTranscriptArgs(call.args);
-            const killedTaskId = killedTaskFromToolCall(call, action);
-            if (killedTaskId) {
-                const killIdx = openBackgroundCommands.findIndex(
-                    (entry) =>
-                        entry.callId === killedTaskId
-                        || (entry.taskId !== undefined && matchesBackgroundTaskId(killedTaskId, entry.taskId))
-                );
-                if (killIdx >= 0) {
-                    const killed = openBackgroundCommands.splice(killIdx, 1)[0]!;
-                    messages.push(buildAgyBackgroundKilledToolResult(killed.callId));
-                }
+            const killed = consumeKilledAgyBackgroundCommand(call, action, openBackgroundCommands);
+            if (killed) {
+                messages.push(buildAgyBackgroundKilledToolResult(killed.callId));
             }
             const id = `agy-wakeup-${sessionId}-${step.step_index}-${callIdx}`;
             const resultInfo = action

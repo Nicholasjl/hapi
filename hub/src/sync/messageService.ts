@@ -705,7 +705,7 @@ export class MessageService {
         // The offline path needs the re-check because it awaits the
         // markInvoked between the lookup and the delete.
         const now = Date.now()
-        if (scheduledAt !== null && scheduledAt > now) {
+        if (lookup.status === 'held' || (scheduledAt !== null && scheduledAt > now)) {
             this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
             this.forgetScheduledMatureNotified([localId])
             this.publisher.emit({
@@ -808,7 +808,7 @@ export class MessageService {
                 message: toDecryptedMessage(lookup.message)
             }
         }
-        if (lookup.status === 'queued') {
+        if (lookup.status === 'queued' || lookup.status === 'held') {
             return { status: 'already-queued', localId: lookup.localId }
         }
         if (!lookup.localId) return { status: 'not-found' }
@@ -1052,8 +1052,9 @@ export class MessageService {
         }
 
         const sentFrom = payload.sentFrom ?? 'webapp'
+        const metadata = this.store.sessions.getSession(sessionId)?.metadata
         const deliveryMode = getNormalizedDeliveryMode(
-            this.store.sessions.getSession(sessionId)?.metadata,
+            metadata,
             payload.deliveryMode,
             payload.scheduledAt
         )
@@ -1094,6 +1095,8 @@ export class MessageService {
             ? msg.content
             : contentForDeferredDelivery(msg.content)
         const shouldEmitToCli = msg.deliveryState !== 'indeterminate'
+            && (inserted.inserted || !isObject(metadata) || metadata.flavor !== 'hermes'
+                || this.store.messages.lookupQueuedMessage(actualSessionId, msg.id).status === 'queued')
         this.onSessionActivity?.(actualSessionId, msg.createdAt)
 
         // Only emit to CLI if the message is not scheduled for the future.
@@ -1133,6 +1136,7 @@ export class MessageService {
                 localId: msg.localId,
                 content: msg.content,
                 createdAt: msg.createdAt,
+                receivedAt: msg.receivedAt,
                 invokedAt: msg.invokedAt,
                 scheduledAt: msg.scheduledAt,
                 ...(msg.deliveryState ? { deliveryState: msg.deliveryState } : {}),
@@ -1172,6 +1176,7 @@ export class MessageService {
         sessionId: string,
         invokedAt: number
     ): { localIds: string[]; invokedAt: number } | null {
+        if ((this.store.sessions.getSession(sessionId)?.metadata as Metadata | null)?.flavor === 'hermes') return null
         const queued = this.store.messages.getImmediateQueuedLocalMessages(sessionId)
         const localIds = queued
             .map((m) => m.localId)
@@ -1182,7 +1187,15 @@ export class MessageService {
                 && !isSessionReceiptMessageLocalId(id)
             )
         if (localIds.length === 0) return null
-        this.store.messages.markMessagesInvoked(sessionId, localIds, invokedAt)
+        // `agentDelivered: false` because that is simply what happened: the
+        // sweep stamps `invoked_at` to unpin the floating bar on rows the
+        // runtime never received (#1717). The `sweptAt === invokedAt` check
+        // below already excludes them from answering a blocker, so this is
+        // defence in depth — but it puts the truth in the row rather than
+        // leaving it inferable from one guard.
+        this.store.messages.markMessagesInvoked(sessionId, localIds, invokedAt, { agentDelivered: false })
+        // Record that THIS invokedAt came from the sweep, not a runtime ACK.
+        this.store.messages.markMessagesSwept(sessionId, localIds, invokedAt)
         this.forgetScheduledMatureNotified(localIds)
         this.publisher.emit({ type: 'messages-consumed', sessionId, localIds, invokedAt })
         return { localIds, invokedAt }

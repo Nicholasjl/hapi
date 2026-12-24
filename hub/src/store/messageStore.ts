@@ -8,6 +8,7 @@ import type { StoredMessage } from './types'
 import {
     addMessage,
     upsertToolCallMessage,
+    reconcileLegacyGeneratedImageMessage,
     getLiveToolWork,
     syncNativeQueuedMessage,
     addImportedMessage,
@@ -23,6 +24,7 @@ import {
     getMessagesAfterPosition,
     getNewestMessagePosition,
     getMessageEpoch,
+    getMessageRewriteEpoch,
     bumpMessageEpoch,
     getLocalMessageStates,
     getUninvokedLocalMessages,
@@ -33,6 +35,7 @@ import {
     minFutureScheduledAtBySessionIds,
     countMessages,
     markMessagesInvoked,
+    markMessagesSwept,
     markMessagesIndeterminate,
     markDispatchingMessagesIndeterminate,
     setMessagesDeliveryState,
@@ -40,13 +43,16 @@ import {
     mergeSessionMessages,
     moveUninvokedScheduledMessages,
     moveUninvokedMessages,
+    type CopyStoredMessageInput,
     copyMessageToSession as copyStoredMessageToSession,
     copyMessagesToSession as copyStoredMessagesToSession,
     addMessageSweepingLiveSnapshots,
     deleteLiveTextSnapshots,
     getAllMessages,
     hasMessageOutsideLocalIdPrefix,
+    getInvokedMessages,
     getMessagesAfterSeq,
+    getMessagesPage,
     getMaxSeq,
     getMinSeq,
     getMessageSeqById,
@@ -68,6 +74,15 @@ import {
     type SessionMessageContentSearchResult
 } from './messageContentSearch'
 
+export function hermesClaimPatterns(claimId: string): [string, string] {
+    return [`dispatching:${claimId}:*`, `indeterminate:${claimId}:*`]
+}
+
+export function hermesClaimTime(state: string | undefined): number | undefined {
+    const timestamp = Number(state?.split(':')[2])
+    return Number.isSafeInteger(timestamp) && timestamp > 0 ? timestamp : undefined
+}
+
 export class MessageStore {
     private readonly db: Database
 
@@ -79,8 +94,8 @@ export class MessageStore {
         return truncateOpenCodeRewind(this.db, sessionId, cutoffSeq, boundaryId)
     }
 
-    addMessage(sessionId: string, content: unknown, localId?: string, scheduledAt?: number | null, createdAt?: number): StoredMessage {
-        return addMessage(this.db, sessionId, content, localId, scheduledAt, createdAt)
+    addMessage(sessionId: string, content: unknown, localId?: string, scheduledAt?: number | null, createdAt?: number, receivedAt?: number): StoredMessage {
+        return addMessage(this.db, sessionId, content, localId, scheduledAt, createdAt, receivedAt)
     }
     addMessageSweepingLiveSnapshots(
         sessionId: string,
@@ -98,6 +113,15 @@ export class MessageStore {
 
     upsertToolCallMessage(sessionId: string, content: unknown, callId: string, localId?: string, createdAt?: number): UpsertToolCallResult {
         return upsertToolCallMessage(this.db, sessionId, content, callId, localId, createdAt)
+    }
+
+    reconcileLegacyGeneratedImageMessage(
+        sessionId: string,
+        localId: string,
+        incomingContent: unknown,
+        legacyGeneratedImageId: string
+    ): StoredMessage | null {
+        return reconcileLegacyGeneratedImageMessage(this.db, sessionId, localId, incomingContent, legacyGeneratedImageId)
     }
 
     /** Whether the session tail still holds unsettled tool work (see
@@ -120,7 +144,7 @@ export class MessageStore {
 
     copyMessageToSession(
         sessionId: string,
-        message: Pick<StoredMessage, 'content' | 'createdAt' | 'localId' | 'invokedAt' | 'scheduledAt' | 'deliveryState'>
+        message: CopyStoredMessageInput
     ): StoredMessage {
         // 中文注释：重复会话合并时需要保留源消息的时间戳和排队信息，因此走专门的复制入口而不是普通 addMessage。
         return copyStoredMessageToSession(this.db, sessionId, message)
@@ -128,7 +152,7 @@ export class MessageStore {
 
     copyMessagesToSession(
         sessionId: string,
-        messages: Array<Pick<StoredMessage, 'content' | 'createdAt' | 'localId' | 'invokedAt' | 'scheduledAt' | 'deliveryState'>>
+        messages: CopyStoredMessageInput[]
     ): number {
         return copyStoredMessagesToSession(this.db, sessionId, messages)
     }
@@ -141,8 +165,16 @@ export class MessageStore {
         return hasMessageOutsideLocalIdPrefix(this.db, sessionId, prefix)
     }
 
+    getInvokedMessages(sessionId: string): StoredMessage[] {
+        return getInvokedMessages(this.db, sessionId)
+    }
+
     getMessagesAfterSeq(sessionId: string, afterSeq: number): StoredMessage[] {
         return getMessagesAfterSeq(this.db, sessionId, afterSeq)
+    }
+
+    getMessagesPage(sessionId: string, afterSeq: number, limit: number): StoredMessage[] {
+        return getMessagesPage(this.db, sessionId, afterSeq, limit)
     }
 
     getMaxSeq(sessionId: string): number {
@@ -192,6 +224,10 @@ export class MessageStore {
 
     getMessageEpoch(sessionId: string): number {
         return getMessageEpoch(this.db, sessionId)
+    }
+
+    getMessageRewriteEpoch(sessionId: string, messageEpoch: number): number {
+        return getMessageRewriteEpoch(this.db, sessionId, messageEpoch)
     }
 
     bumpMessageEpoch(sessionId: string): number {
@@ -288,6 +324,31 @@ export class MessageStore {
         return lookupQueuedMessage(this.db, sessionId, messageId)
     }
 
+    reconcileHermesDispatch(sessionId: string, localIds: string[], state: 'dispatching' | 'queued', claimId: string) {
+        const now = Date.now()
+        const eligible = `session_id = ? AND local_id IN (${localIds.map(() => '?').join(', ')})
+            AND invoked_at IS NULL AND (scheduled_at IS NULL OR scheduled_at <= ?)
+            AND (delivery_state = 'queued' OR delivery_state GLOB ? OR delivery_state GLOB ?)`
+        const params = [sessionId, ...localIds, now, ...hermesClaimPatterns(claimId)]
+        return this.db.transaction(() => {
+            const rows = prepareCached(this.db, `SELECT local_id, delivery_state FROM messages WHERE ${eligible} ORDER BY seq`)
+                .all(...params) as Array<{ local_id: string; delivery_state: string }>
+            const ok = rows.length === localIds.length
+            const claimedAt = hermesClaimTime(rows[0]?.delivery_state) ?? now
+            const next = ok && state === 'dispatching' ? `dispatching:${claimId}:${claimedAt}` : 'queued'
+            prepareCached(this.db, `UPDATE messages SET delivery_state = ? WHERE ${eligible}`).run(next, ...params)
+            return ok ? { ok } : { ok, queuedLocalIds: rows.map(row => row.local_id) }
+        })()
+    }
+
+    holdQueuedMessage(sessionId: string, messageId: string): void {
+        prepareCached(this.db, `
+            UPDATE messages SET delivery_state = 'held'
+            WHERE session_id = ? AND id = ? AND invoked_at IS NULL
+              AND delivery_state = 'queued' AND (scheduled_at IS NULL OR scheduled_at <= ?)
+        `).run(sessionId, messageId, Date.now())
+    }
+
     deleteQueuedMessageById(sessionId: string, messageId: string): boolean {
         return deleteQueuedMessageById(this.db, sessionId, messageId)
     }
@@ -296,8 +357,17 @@ export class MessageStore {
         return claimIndeterminateMessage(this.db, sessionId, messageId)
     }
 
-    markMessagesInvoked(sessionId: string, localIds: string[], invokedAt: number): number {
-        return markMessagesInvoked(this.db, sessionId, localIds, invokedAt)
+    markMessagesSwept(sessionId: string, localIds: string[], sweptAt: number): number {
+        return markMessagesSwept(this.db, sessionId, localIds, sweptAt)
+    }
+
+    markMessagesInvoked(
+        sessionId: string,
+        localIds: string[],
+        invokedAt: number,
+        options?: { agentDelivered?: boolean }
+    ): number {
+        return markMessagesInvoked(this.db, sessionId, localIds, invokedAt, options)
     }
 
     markDispatchingMessagesIndeterminate(sessionId: string): string[] {

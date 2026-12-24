@@ -1,5 +1,7 @@
+import type { AgentStateRequest } from '@hapi/protocol/types'
 import type { AttachmentMetadata, MessageStatus } from '@/types/api'
 import type { ThreadGoal } from '@/types/api'
+import type { BackgroundWorkRef } from '@hapi/protocol/backgroundWork'
 import type { InlineMediaSource } from '@/chat/inlineMediaSource'
 
 export type UsageData = {
@@ -40,7 +42,7 @@ export type RoundSummary = {
 
 export type AgentEvent =
     | { type: 'switch'; mode: 'local' | 'remote' }
-    | { type: 'message'; message: string }
+    | { type: 'message'; message: string; /** Pi extension custom message label */ customType?: string }
     | { type: 'error'; message: string }
     | { type: 'title-changed'; title: string }
     | { type: 'limit-reached'; endsAt: number; limitType: string }
@@ -91,6 +93,7 @@ export type ToolResult = {
     uuid: string
     parentUUID: string | null
     permissions?: ToolResultPermission
+    background?: BackgroundWorkRef
 }
 
 export type GeneratedImageContent = {
@@ -101,6 +104,18 @@ export type GeneratedImageContent = {
     uuid: string
     parentUUID: string | null
     source?: InlineMediaSource
+}
+
+export type DisplayLinkItem = {
+    href: string
+    title?: string
+}
+
+export type DisplayLinksContent = {
+    type: 'display-links'
+    urls: DisplayLinkItem[]
+    uuid: string
+    parentUUID: string | null
 }
 
 export type CodexReviewFinding = {
@@ -138,6 +153,7 @@ export type NormalizedAgentContent =
     | ToolUse
     | ToolResult
     | GeneratedImageContent
+    | DisplayLinksContent
     | {
         type: 'codex-review'
         review: CodexReview
@@ -187,6 +203,7 @@ export type NormalizedMessage = ({
 
 export type ToolPermission = {
     id: string
+    approvalOptions?: AgentStateRequest['approvalOptions']
     status: 'pending' | 'approved' | 'denied' | 'canceled' | 'resolved'
     reason?: string
     mode?: string
@@ -227,6 +244,7 @@ export type ChatToolCall = {
     nativeKind?: string | null
     result?: unknown
     permission?: ToolPermission
+    background?: BackgroundWorkRef
 }
 
 export type UserTextBlock = {
@@ -319,6 +337,17 @@ export type GeneratedImageBlock = {
     meta?: unknown
 }
 
+export type DisplayLinksBlock = {
+    kind: 'display-links'
+    id: string
+    localId: string | null
+    createdAt: number
+    invokedAt?: number | null
+    urls: DisplayLinkItem[]
+    roundSummary?: RoundSummary
+    meta?: unknown
+}
+
 export type AgentEventBlock = {
     kind: 'agent-event'
     id: string
@@ -344,4 +373,4 @@ export type ToolCallBlock = {
     meta?: unknown
 }
 
-export type ChatBlock = UserTextBlock | AgentTextBlock | AgentReasoningBlock | CodexReviewBlock | CliOutputBlock | ToolCallBlock | GeneratedImageBlock | AgentEventBlock
+export type ChatBlock = UserTextBlock | AgentTextBlock | AgentReasoningBlock | CodexReviewBlock | CliOutputBlock | ToolCallBlock | GeneratedImageBlock | DisplayLinksBlock | AgentEventBlock

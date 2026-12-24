@@ -110,6 +110,22 @@ function buildImportMetadata(options: {
         const importedAt = existing[source.importTimestampKey]
         metadata[source.importTimestampKey] = typeof importedAt === 'number' ? importedAt : Date.now()
     }
+    if (source.flavor === 'agy') {
+        let maxStepIndex: number | null = typeof existing.agyImportedStepIndex === 'number'
+            ? existing.agyImportedStepIndex
+            : null
+        for (const msg of transcript.messages) {
+            const match = typeof msg.anchor === 'string' ? /^step:(\d+):/.exec(msg.anchor) : null
+            if (!match) continue
+            const stepIdx = Number(match[1])
+            if (Number.isSafeInteger(stepIdx) && (maxStepIndex === null || stepIdx > maxStepIndex)) {
+                maxStepIndex = stepIdx
+            }
+        }
+        if (maxStepIndex !== null) {
+            metadata.agyImportedStepIndex = maxStepIndex
+        }
+    }
     // The primary native id follows the transcript only when the session does
     // not carry one yet: Codex fork provenance renames the primary id while
     // keeping the alias, and a re-sync must preserve it. A rotated Claude id
@@ -172,6 +188,7 @@ function emitImportedMessages(engine: SyncEngine, sessionId: string, messages: S
                 localId: message.localId,
                 content: message.content,
                 createdAt: message.createdAt,
+                receivedAt: message.receivedAt,
                 invokedAt: message.invokedAt
             }
         })
@@ -527,6 +544,9 @@ export function runLocalImportSync(options: {
             const activityAt = committed.appended.at(-1)?.createdAt ?? transcript.modifiedAt
             engine.recordSessionActivity(hapiSessionId, activityAt)
             emitImportedMessages(engine, hapiSessionId, committed.appended)
+            // Live ingestion stamped a footer per imported row; only the
+            // transcript as a whole can say whether it is still unanswered.
+            engine.reconcileNotifySignalAfterImport(hapiSessionId)
             engine.handleRealtimeEvent({ type: 'session-updated', sessionId: hapiSessionId })
             return outcome
         } catch (error) {

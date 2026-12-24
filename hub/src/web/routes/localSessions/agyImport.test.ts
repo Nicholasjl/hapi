@@ -13,11 +13,12 @@ import { AGY_LOCAL_SESSION_SOURCE, CLAUDE_LOCAL_SESSION_SOURCE } from './sources
 
 function machine(
     id = 'm-1',
-    capabilities: string[] = [MACHINE_CAPABILITIES.LocalSessionImport, MACHINE_CAPABILITIES.AgyImportedResume]
+    capabilities: string[] = [MACHINE_CAPABILITIES.LocalSessionImport, MACHINE_CAPABILITIES.AgyImportedResume],
+    namespace = 'default'
 ): Machine {
     return {
         id,
-        namespace: 'default',
+        namespace,
         seq: 1,
         createdAt: 1,
         updatedAt: 1,
@@ -124,6 +125,7 @@ function createHarness(options: {
             return { success: true, sessions: [page] }
         },
         recordSessionActivity: () => {},
+        reconcileNotifySignalAfterImport: () => {},
         handleRealtimeEvent: () => {},
         applySessionConfig: async (sessionId: string, config: Record<string, unknown>) => {
             appliedConfigs.push([sessionId, config])
@@ -200,6 +202,7 @@ describe('Antigravity local session routes & anchored import', () => {
         const createdRow = store.sessions.getSessionByNamespace(hapiSessionId, 'default')!
         expect((createdRow.metadata as Record<string, unknown>).path).toBe('/tmp/saved-proj-a')
         expect(typeof (createdRow.metadata as Record<string, unknown>).agyImportedAt).toBe('number')
+        expect((createdRow.metadata as Record<string, unknown>).agyImportedStepIndex).toBe(1)
 
         // GET /api/agy/sessions exposes savedCwd, acpResumeSupported, hapiSessionId, and continuedInHapi = undefined before HAPI turns.
         const listBeforeHapi = await (await app.request('/api/agy/sessions')).json() as { sessions: Array<Record<string, unknown>> }
@@ -241,6 +244,8 @@ describe('Antigravity local session routes & anchored import', () => {
         })
         expect((store.sessions.getSessionByNamespace(hapiSessionId, 'default')!.metadata as Record<string, unknown>).path)
             .toBe('/tmp/saved-proj-a')
+        expect((store.sessions.getSessionByNamespace(hapiSessionId, 'default')!.metadata as Record<string, unknown>).agyImportedStepIndex)
+            .toBe(2)
 
         // Simulate a live HAPI user turn added after import -> continuedInHapi becomes true without decoding message contents, and re-import returns transcript_diverged (R4).
         store.messages.addMessage(hapiSessionId, userMsg('live turn from HAPI'), 'live-user-1')
@@ -451,5 +456,107 @@ describe('Antigravity local session routes & anchored import', () => {
 
         expect(store.sessions.getSessionByNamespace(imported.hapiSessionId!, 'default')).not.toBeNull()
         expect(store.sessions.getSessionByNamespace(otherMachineSession.id, 'default')).not.toBeNull()
+    })
+
+    it('supports listing and importing local sessions in named namespaces scoped to the caller namespace', async () => {
+        const store = new Store(':memory:')
+        stores.push(store)
+        const teamMachine = machine('m-team', [MACHINE_CAPABILITIES.LocalSessionImport, MACHINE_CAPABILITIES.AgyImportedResume], 'team-alpha')
+        const defaultMachine = machine('m-default', [MACHINE_CAPABILITIES.LocalSessionImport, MACHINE_CAPABILITIES.AgyImportedResume], 'default')
+        const machines = [defaultMachine, teamMachine]
+        const pickedMachineIds: string[] = []
+
+        const claudeTranscript: LocalTranscript = {
+            flavor: 'claude',
+            id: 'claude-team-1',
+            title: 'Team Claude session',
+            cwd: '/tmp/project',
+            file: '/tmp/claude-team-1.jsonl',
+            modifiedAt: 1,
+            messages: [{ id: 'claude:u1', anchor: 'u1', createdAt: 1, content: userMsg('team hi') }]
+        }
+        const claudeSummary: LocalTranscriptSummary = {
+            flavor: 'claude',
+            id: 'claude-team-1',
+            title: 'Team Claude session',
+            cwd: '/tmp/project',
+            file: '/tmp/claude-team-1.jsonl',
+            modifiedAt: 1
+        }
+
+        const engine = {
+            getOnlineMachinesByNamespace: (ns: string) => machines.filter((candidate) => candidate.namespace === ns),
+            getSessionsByNamespace: (ns: string) => store.sessions.getSessionsByNamespace(ns),
+            listLocalSessionsForMachine: async (machineId: string, payload: Record<string, unknown>) => {
+                pickedMachineIds.push(machineId)
+                const isClaude = payload.flavor === 'claude'
+                if (!payload.sessionIds) {
+                    return { success: true, sessions: [isClaude ? claudeSummary : agySummary({ id: 'agy-team-1' })] }
+                }
+                return { success: true, sessions: [isClaude ? claudeTranscript : agyTranscript({ id: 'agy-team-1' })] }
+            },
+            recordSessionActivity: () => {},
+            reconcileNotifySignalAfterImport: () => {},
+            handleRealtimeEvent: () => {},
+            applySessionConfig: async () => {}
+        } as unknown as SyncEngine
+
+        const app = new Hono<WebAppEnv>()
+        app.use('*', async (c, next) => {
+            c.set('namespace', 'team-alpha')
+            await next()
+        })
+        app.route('/api', createLocalSessionRoutes({
+            store,
+            getSyncEngine: () => engine,
+            sources: [AGY_LOCAL_SESSION_SOURCE, CLAUDE_LOCAL_SESSION_SOURCE]
+        }))
+
+        const agyList = await app.request('/api/agy/sessions')
+        expect(agyList.status).toBe(200)
+        expect(await agyList.json()).toMatchObject({
+            success: true,
+            machineId: 'm-team',
+            sessions: [expect.objectContaining({ id: 'agy-team-1' })]
+        })
+
+        const agyImport = await app.request('/api/agy/import-sessions', {
+            method: 'POST',
+            body: JSON.stringify({ sessionIds: ['agy-team-1'], cwd: '/tmp/project' })
+        })
+        expect(agyImport.status).toBe(200)
+        const agyBody = await agyImport.json() as { success: boolean; machineId: string; results: Array<{ hapiSessionId: string; action: string }> }
+        const agyHapiSessionId = agyBody.results[0]!.hapiSessionId
+        expect(agyBody).toMatchObject({
+            success: true,
+            machineId: 'm-team',
+            results: [expect.objectContaining({ action: 'created' })]
+        })
+        expect(store.sessions.getSessionByNamespace(agyHapiSessionId, 'team-alpha')).not.toBeNull()
+        expect(store.sessions.getSessionByNamespace(agyHapiSessionId, 'default')).toBeNull()
+
+        const claudeList = await app.request('/api/claude/sessions')
+        expect(claudeList.status).toBe(200)
+        expect(await claudeList.json()).toMatchObject({
+            success: true,
+            machineId: 'm-team',
+            sessions: [expect.objectContaining({ id: 'claude-team-1' })]
+        })
+
+        const claudeImport = await app.request('/api/claude/import-sessions', {
+            method: 'POST',
+            body: JSON.stringify({ sessionIds: ['claude-team-1'], cwd: '/tmp/project' })
+        })
+        expect(claudeImport.status).toBe(200)
+        const claudeBody = await claudeImport.json() as { success: boolean; machineId: string; results: Array<{ hapiSessionId: string; action: string }> }
+        const claudeHapiSessionId = claudeBody.results[0]!.hapiSessionId
+        expect(claudeBody).toMatchObject({
+            success: true,
+            machineId: 'm-team',
+            results: [expect.objectContaining({ action: 'created' })]
+        })
+        expect(store.sessions.getSessionByNamespace(claudeHapiSessionId, 'team-alpha')).not.toBeNull()
+        expect(store.sessions.getSessionByNamespace(claudeHapiSessionId, 'default')).toBeNull()
+        expect(pickedMachineIds.every((id) => id === 'm-team')).toBe(true)
     })
 })

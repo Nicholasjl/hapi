@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Session } from './types'
 import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -197,6 +197,34 @@ function triggerIncomingUserMessage(
         }
     })
 }
+
+it.each([true, false])('retries the Hermes receipt after a disconnect until the hub replies ok=%s', async (ok) => {
+    const client = new ApiSessionClient('token', createSession({ namespace: 'default' }))
+    const socket = socketHarness.sockets.at(-1)!
+    const claimId = crypto.randomUUID()
+    const receipts: unknown[] = []
+    socket.connected = true
+    socket.emitWithAckImpl = async (event, payload) => {
+        if (event !== 'messages-consumed') return {}
+        receipts.push(payload)
+        if (receipts.length === 1) {
+            socket.connected = false
+            throw new Error('disconnected before receipt reached hub')
+        }
+        return { ok }
+    }
+    try {
+        client.emitMessagesConsumed(['prompt'], { claimId })
+        expect(receipts).toEqual([{ sid: client.sessionId, localIds: ['prompt'], claimId }])
+        socket.triggerConnect()
+        await vi.waitFor(() => expect(receipts).toEqual([receipts[0], receipts[0]]), { timeout: 3000 })
+        await new Promise(resolve => setTimeout(resolve, 1400))
+        expect(receipts).toHaveLength(2)
+        expect(socket.emitted.filter(event => event.event === 'messages-consumed')).toEqual([])
+    } finally {
+        client.close()
+    }
+})
 
 describe('ApiSessionClient input buffered during initialization', () => {
     function message(text: string, localId: string, seq: number) {
@@ -421,11 +449,12 @@ describe('ApiSessionClient lazy materialization', () => {
         socket.triggerConnect()
         await flushTask
 
+        // The connect that flushes the queue must not follow session-end
+        // with a session-alive, which would mark the ended session active.
         expect(socket.emitted.map((entry) => entry.event)).toEqual([
             'message',
             'message',
-            'session-end',
-            'session-alive'
+            'session-end'
         ])
         client.close()
     })
@@ -2537,5 +2566,57 @@ describe('ApiSessionClient metadata cancellation and reconnect ordering', () => 
             sid: client.sessionId
         })
         client.close()
+    })
+})
+
+describe('ApiSessionClient after session-end', () => {
+    const lifecycleEvents = (socket: (typeof socketHarness.sockets)[number]) =>
+        socket.emitted.map((entry) => entry.event).filter((event) => event === 'session-end' || event === 'session-alive')
+
+    beforeEach(() => {
+        socketHarness.sockets.length = 0
+        axiosHarness.get.mockReset()
+        axiosHarness.get.mockImplementation(async (url: string) => (
+            String(url).endsWith('/messages')
+                ? { data: { messages: [] } }
+                : { data: { session: { metadataVersion: 0, metadata: null } } }
+        ))
+    })
+
+    it('does not announce the session alive when it reconnects after session-end', () => {
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets[0]!
+        client.keepAlive(true, 'remote')
+
+        // Transport drops; socket.io buffers session-end and flushes it before
+        // the reconnect's 'connect' handler runs.
+        socket.connected = false
+        socket.trigger('disconnect', 'transport close')
+        socket.emitted.length = 0
+        client.sendSessionDeath('terminated')
+        socket.triggerConnect()
+
+        try {
+            expect(lifecycleEvents(socket)).toEqual(['session-end'])
+        } finally {
+            client.close()
+        }
+    })
+
+    it('drops a heartbeat sent after session-end', () => {
+        const client = new ApiSessionClient('token', createSession())
+        const socket = socketHarness.sockets[0]!
+        client.keepAlive(true, 'remote')
+        socket.emitted.length = 0
+
+        client.sendSessionDeath('terminated')
+        // A winding-down agent can still report thinking/mode changes.
+        client.keepAlive(false, 'remote')
+
+        try {
+            expect(lifecycleEvents(socket)).toEqual(['session-end'])
+        } finally {
+            client.close()
+        }
     })
 })

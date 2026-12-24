@@ -47,6 +47,7 @@ import { createCursorLocalSessionRoutes } from './routes/cursorLocalSessions'
 import { createPushRoutes } from './routes/push'
 import { createDevicesRoutes } from './routes/devices'
 import { createVoiceRoutes } from './routes/voice'
+import { createGithubCredentialRoutes } from './routes/githubCredential'
 import { createHubSettingsRoutes } from './routes/hubSettings'
 import { createWorkGraphRoutes } from './routes/workGraph'
 import type { SSEManager } from '../sse/sseManager'
@@ -531,6 +532,7 @@ export function createWebApp(options: {
     app.route('/api', createPushRoutes(options.store, options.vapidPublicKey))
     app.route('/api', createDevicesRoutes(options.store, options.hubId))
     app.route('/api', createVoiceRoutes({ dataDir: configuration.dataDir }))
+    app.route('/api', createGithubCredentialRoutes({ dataDir: configuration.dataDir }))
     // Path is intentionally NOT `/api/events` — that route is the SSE stream.
     app.route('/api', createWorkGraphRoutes(options.store))
 
@@ -763,7 +765,7 @@ export async function startWebServer(options: {
                 }
             }
         },
-        fetch: async (req: Request, server: { upgrade: (req: Request, opts?: unknown) => boolean }) => {
+        fetch: async (req: Request, server: BunServer<WebSocketData>) => {
             const url = new URL(req.url)
             if (url.pathname.startsWith('/socket.io/')) {
                 return socketHandler.fetch(req, server as never)
@@ -822,7 +824,7 @@ export async function startWebServer(options: {
                 return undefined as unknown as Response
             }
 
-            return app.fetch(req)
+            return app.fetch(req, { disableRequestIdleTimeout: (request) => server.timeout(request, 0) })
         }
     })
 

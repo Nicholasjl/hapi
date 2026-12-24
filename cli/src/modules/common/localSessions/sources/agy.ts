@@ -172,10 +172,14 @@ export function createAgyLocalSessionSource(deps?: {
     const readWithMessagesByIds = deps?.listWithMessagesByIds ?? listLocalAgySessionsWithMessagesByIds
     return {
         flavor: 'agy',
-        list: async ({ sessionIds, messageOffset, maxResponseBytes }) => {
+        list: async ({ sessionIds, messageOffset, maxResponseBytes, isSessionWithinWorkspaceRoots }) => {
             if (!sessionIds) {
                 const [sessions, acpResumeSupported] = await Promise.all([
-                    readSummaries(),
+                    readSummaries(
+                        isSessionWithinWorkspaceRoots
+                            ? { isWithinWorkspaceRoots: isSessionWithinWorkspaceRoots }
+                            : undefined
+                    ),
                     resolveAgyAcpResumeSupported(deps?.probeAcpSupported)
                 ])
                 return sessions.map((session) => toItem({

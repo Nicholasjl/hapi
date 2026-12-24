@@ -74,9 +74,11 @@ public final class ChatInteractor {
     /// Grok/opencode in-session effort options (feeds ``config``).
     public private(set) var agentEfforts: ReasoningEffortOptionsResponse?
     /// `GET /slash-commands` result: nil until loaded; a failure retries on
-    /// the next `/`.
-    private var slashCommandsFetched: [SlashCommand]?
-    private var slashCommandsLoading = false
+    /// the next `/` or Hermes catalog revision change.
+    private var slashCommandsFetched: (revision: String?, commands: [SlashCommand])?
+    @ObservationIgnored private var slashCommandsLoading: (revision: String?, requestId: Int, task: Task<Void, Never>)?
+    @ObservationIgnored private var slashCommandsRequestId = 0
+    @ObservationIgnored private var lastObservedSlashState: (open: Bool, revision: String?)?
     /// One config POST at a time (compare-and-set, like the Android
     /// `configOpPending`); exposed so the sheet can render a busy state.
     public private(set) var configOpPending = false
@@ -227,6 +229,7 @@ public final class ChatInteractor {
     public func activate() {
         guard !isActive else { return }
         isActive = true
+        observeSlashCatalogRevision()
         statesTask = Task { [weak self] in
             guard let self else { return }
             let controller = await self.windows.open(sessionId: self.sessionId)
@@ -252,6 +255,9 @@ public final class ChatInteractor {
         isActive = false
         statesTask?.cancel()
         statesTask = nil
+        slashCommandsLoading?.task.cancel()
+        slashCommandsLoading = nil
+        lastObservedSlashState = nil
         flushPendingDraft()
     }
 
@@ -346,9 +352,10 @@ public final class ChatInteractor {
     public var slashSuggestions: [SlashCommand] {
         guard composerDestination == .chat,
               let query = SlashCommandSuggestions.query(of: composerText) else { return [] }
-        let names = sessionStore.detail(for: sessionId)?.metadata?.slashCommands
+        let metadata = sessionStore.detail(for: sessionId)?.metadata
+        let fetched = slashCommandsFetched?.revision == metadata?.hermesCatalogRevision ? slashCommandsFetched?.commands : nil
         return SlashCommandSuggestions.filter(
-            SlashCommandSuggestions.merge(metadataNames: names, fetched: slashCommandsFetched),
+            SlashCommandSuggestions.merge(metadataNames: metadata?.slashCommands, fetched: fetched),
             query: query
         )
     }
@@ -452,26 +459,25 @@ public final class ChatInteractor {
 
     /// Send an explicit prompt (e.g., formatted diff review comments) through
     /// the optimistic send pipeline without disturbing any unsent composer draft.
-    public func sendPromptText(_ rawText: String, as mode: MessageDeliveryMode? = nil) {
-        guard !isSending, !scratchlistBusy else { return }
+    /// A replacement session remains the draft's destination even if the retry fails.
+    public func sendPromptText(
+        _ rawText: String, as mode: MessageDeliveryMode? = nil
+    ) async -> (accepted: Bool, sessionId: String) {
+        guard !isSending, !scratchlistBusy else { return (false, scratchlistSendTarget ?? sessionId) }
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else { return (false, scratchlistSendTarget ?? sessionId) }
         let deliveryMode = mode ?? (followUpDefault == nil ? .queue : .default)
         isSending = true
-        let localId = makeLocalId()
-        let createdAt = now()
-        Task { [weak self] in
-            guard let self else { return }
-            await self.performSend(
-                text: text,
-                localId: localId,
-                createdAt: createdAt,
-                deliveryMode: deliveryMode,
-                attachments: nil,
-                scheduledAt: nil,
-                isRetry: false
-            )
-        }
+        let acceptedSession = await performSend(
+            text: text,
+            localId: makeLocalId(),
+            createdAt: now(),
+            deliveryMode: deliveryMode,
+            attachments: nil,
+            scheduledAt: nil,
+            isRetry: false
+        )
+        return (acceptedSession != nil, acceptedSession ?? scratchlistSendTarget ?? sessionId)
     }
 
     /// Screen-level notices (attachment prep failures, mic permission) ride
@@ -686,7 +692,7 @@ public final class ChatInteractor {
     /// first in submission order, then scheduled by fire time.
     public var queuedRows: [QueuedMessageRow] {
         guard let windowState else { return [] }
-        let thinking = currentSessionState().thinking
+        let session = currentSessionState()
         let queued = windowState.messages.filter {
             $0.isQueuedForInvocation && $0.localId.map(directSendLocalIds.contains) != true
         }
@@ -699,9 +705,12 @@ public final class ChatInteractor {
             if lhsKey != rhsKey { return lhsKey < rhsKey }
             return lhs.offset < rhs.offset
         }.map(\.element)
+        let deliveryActive = session.active && (session.thinking || currentFlavor() == "hermes")
         return sorted.map { row in
             let preview = Self.queuedPreview(row)
-            let canAct = Self.hasServerEcho(row) && !queuedOpPending
+            let pending = row.status == .dispatching && deliveryActive
+            let indeterminate = row.status == .indeterminate || (row.status == .dispatching && !pending)
+            let canAct = Self.hasServerEcho(row) && !queuedOpPending && !pending
             return QueuedMessageRow(
                 id: row.id,
                 localId: row.localId,
@@ -709,8 +718,8 @@ public final class ChatInteractor {
                 attachmentNames: preview.attachmentNames,
                 scheduledAt: row.scheduledAt,
                 canAct: canAct,
-                canSteer: canAct && thinking && row.scheduledAt == nil && row.status != .indeterminate,
-                indeterminate: row.status == .indeterminate
+                canSteer: canAct && session.thinking && row.scheduledAt == nil && !indeterminate,
+                indeterminate: indeterminate
             )
         }
     }
@@ -1178,18 +1187,50 @@ public final class ChatInteractor {
 
     // MARK: - Slash commands
 
-    /// Once per screen (near-static list); RPC failure is silent — the
-    /// metadata names still populate the menu.
-    private func loadSlashCommands() {
-        guard slashCommandsFetched == nil, !slashCommandsLoading else { return }
-        slashCommandsLoading = true
-        Task { [weak self] in
-            guard let self else { return }
-            defer { self.slashCommandsLoading = false }
-            guard let response = try? await self.api.slashCommands(sessionId: self.sessionId),
-                  response.success, let commands = response.commands else { return }
-            self.slashCommandsFetched = commands
+    private func observeSlashCatalogRevision() {
+        guard isActive else { return }
+        let snapshot = withObservationTracking {
+            (
+                open: SlashCommandSuggestions.query(of: composerText) != nil,
+                revision: sessionStore.detail(for: sessionId)?.metadata?.hermesCatalogRevision
+            )
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive else { return }
+                let previous = self.lastObservedSlashState
+                self.observeSlashCatalogRevision()
+                if let current = self.lastObservedSlashState,
+                   current.open,
+                   previous?.open != true || previous?.revision != current.revision {
+                    self.loadSlashCommands()
+                }
+            }
         }
+        lastObservedSlashState = snapshot
+    }
+
+    private func loadSlashCommands() {
+        let revision = sessionStore.detail(for: sessionId)?.metadata?.hermesCatalogRevision
+        if let fetched = slashCommandsFetched, fetched.revision == revision { return }
+        if let loading = slashCommandsLoading, loading.revision == revision { return }
+        slashCommandsLoading?.task.cancel()
+        slashCommandsRequestId += 1
+        let requestId = slashCommandsRequestId
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.slashCommandsLoading?.requestId == requestId {
+                    self.slashCommandsLoading = nil
+                }
+            }
+            guard let response = try? await self.api.slashCommands(sessionId: self.sessionId),
+                  !Task.isCancelled,
+                  self.slashCommandsRequestId == requestId,
+                  self.sessionStore.detail(for: self.sessionId)?.metadata?.hermesCatalogRevision == revision,
+                  response.success, let commands = response.commands else { return }
+            self.slashCommandsFetched = (revision, commands)
+        }
+        slashCommandsLoading = (revision, requestId, task)
     }
 
     // MARK: - Conversation history

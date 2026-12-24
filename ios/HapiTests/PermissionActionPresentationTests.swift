@@ -148,6 +148,27 @@ final class PermissionActionPresentationTests: XCTestCase {
         }
     }
 
+    func testHermesCardsShowOnlyOfferedApprovals() throws {
+        func options(_ approvals: String) throws -> PermissionActionOptions {
+            let json = #"{"requests":{"req":{"tool":"Bash","toolCallId":"call","approvalOptions":\#(approvals)}}}"#
+            let state = try JSONDecoder().decode(AgentState.self, from: Data(json.utf8))
+            let entry = try XCTUnwrap(getPermissions(state)["call"])
+            return PermissionActionOptions(flavor: "hermes", toolName: entry.toolName, approvals: entry.permission.approvalOptions)
+        }
+        let once = try options(#"["approved"]"#)
+        XCTAssertTrue(once.canAllow)
+        XCTAssertFalse(once.canAllowForSession)
+        XCTAssertEqual(once.denyAction, .abort)
+        XCTAssertFalse(once.abortInMenu)
+        let session = try options(#"["approved_for_session","denied"]"#)
+        XCTAssertFalse(session.canAllow)
+        XCTAssertTrue(session.canAllowForSession)
+        XCTAssertEqual(session.denyAction, .deny)
+        XCTAssertTrue(session.abortInMenu)
+        XCTAssertTrue(try options(#"["denied"]"#).hasMore)
+        XCTAssertFalse(try options("[]").canAllow)
+    }
+
     func testFlavorAndToolGatesRetainTheirExistingPermissionSemantics() {
         for (flavor, tool, deny, session, edits) in [
             ("claude", "Bash", PermissionAction.deny, true, false),
@@ -291,7 +312,7 @@ final class PermissionActionPresentationTests: XCTestCase {
         let (window, host) = try host(Transcript(driver: driver))
         defer { window.isHidden = true }
         func find(_ view: UIView) -> UICollectionView? {
-            (view as? UICollectionView) ?? view.subviews.lazy.compactMap(find).first
+            (view as? UICollectionView) ?? view.subviews.firstMatchResult(find)
         }
         let list = try XCTUnwrap(find(host.view))
         try await eventually { list.numberOfItems(inSection: 0) == 40 }
@@ -435,7 +456,7 @@ final class PermissionActionPresentationTests: XCTestCase {
     }
 
     private func findScroll(_ view: UIView) -> UIScrollView? {
-        (view as? UIScrollView) ?? view.subviews.lazy.compactMap(findScroll).first
+        (view as? UIScrollView) ?? view.subviews.firstMatchResult(findScroll)
     }
 
     private func eventually(_ condition: () async -> Bool) async throws {

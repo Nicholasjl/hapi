@@ -2352,13 +2352,17 @@ export function NewSession(props: {
                     return
                 }
                 setIsImportingAgySession(true)
+                const reopenSettings = {
+                    model: resolvedModel ?? null,
+                    effort: resolvedEffort ?? null,
+                    permissionMode: nativePermissionMode
+                }
                 if (selectedAgyImportSession.hapiSessionId && selectedAgyImportSession.continuedInHapi) {
                     try {
-                        const reopened = await props.api.reopenSession(selectedAgyImportSession.hapiSessionId, {
-                            model: resolvedModel ?? null,
-                            effort: resolvedEffort ?? null,
-                            permissionMode: nativePermissionMode
-                        })
+                        const reopened = await props.api.reopenSession(
+                            selectedAgyImportSession.hapiSessionId,
+                            reopenSettings
+                        )
                         haptic.notification('success')
                         savePreferredLaunchSettings(machineId, agent, preferredLaunchSettings)
                         clearNewSessionFormDraft()
@@ -2373,13 +2377,13 @@ export function NewSession(props: {
                         // Session was deleted in HAPI since the picker loaded — fall through to fresh import.
                     }
                 }
+                // Pass only history identity, workspace, and machine to import; selected
+                // settings belong on reopen so concurrent tabs or failed reopens do not
+                // commit stale settings into the shared hub row.
                 const result = await props.api.importAgySessions({
                     sessionIds: [selectedAgyImportSession.id],
                     cwd: lockedAgyImportCwd ?? trimmedDirectory,
-                    machineId: machineId,
-                    model: resolvedModel ?? null,
-                    effort: resolvedEffort ?? null,
-                    permissionMode: nativePermissionMode
+                    machineId
                 })
                 const imported = result.results.find((item) => item.agySessionId === selectedAgyImportSession.id)
                 if (imported?.error) {
@@ -2392,7 +2396,7 @@ export function NewSession(props: {
                     return
                 }
                 if (!imported?.hapiSessionId) throw new Error(result.error || t('agyImport.failed.body'))
-                const reopened = await props.api.reopenSession(imported.hapiSessionId)
+                const reopened = await props.api.reopenSession(imported.hapiSessionId, reopenSettings)
                 haptic.notification('success')
                 savePreferredLaunchSettings(machineId, agent, preferredLaunchSettings)
                 clearNewSessionFormDraft()

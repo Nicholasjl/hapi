@@ -1,5 +1,6 @@
 import type { AgentFlavor } from '@hapi/protocol';
 import type { AgentBackend, AgentMessage, AgentSessionConfig, FormElicitationRequest, FormElicitationResponse, PermissionRequest, PermissionResponse, PromptContent } from '@/agent/types';
+import { ACP_REQUEST_ABORT_REASON } from '@/agent/types';
 import { asString, isObject } from '@hapi/protocol';
 import { AcpStdioTransport, isAcpIndeterminateError, type AcpStderrError } from './AcpStdioTransport';
 import { AcpMessageHandler, type AcpTextChunkMode } from './AcpMessageHandler';
@@ -35,6 +36,7 @@ type PendingPermission = {
 type PendingElicitation = {
     sessionId: string;
     settle: (response: FormElicitationResponse) => void;
+    cancelLocally: (reason: string) => void;
 };
 
 type AcpPromptUsage = {
@@ -50,6 +52,12 @@ type AcpUsageUpdate = {
     contextTokens: number | undefined;
     contextWindow: number | undefined;
 };
+
+export class AcpEmptyLoadResultError extends Error {
+    constructor() {
+        super('ACP session/load returned empty result (session not found)');
+    }
+}
 
 export type AcpModelDescriptor = {
     modelId: string;
@@ -335,9 +343,9 @@ export class AcpSdkBackend implements AgentBackend {
         });
 
         if (this.options.elicitationForm) {
-            this.transport.registerRequestHandler('elicitation/create', async (params) => {
-                return await this.handleElicitationRequest(params);
-            });
+            this.transport.registerRequestHandler('elicitation/create', (params, _id, signal) => {
+                return this.handleElicitationRequest(params, signal);
+            }, { cancellable: this.options.flavor === 'opencode' });
         }
 
         const response = await withRetry(
@@ -430,14 +438,6 @@ export class AcpSdkBackend implements AgentBackend {
     /** False until the first prompt: live updates before that have no handler and are dropped. */
     hasMessageHandler(): boolean {
         return this.messageHandler !== null;
-    }
-
-    installIdleMessageHandler(onUpdate: (message: AgentMessage) => void): void {
-        this.messageHandler = new AcpMessageHandler(onUpdate, {
-            textChunkMode: this.options.textChunkMode,
-            flavor: this.options.flavor,
-        });
-        this.childEmitSink = onUpdate;
     }
 
     getAgentVersion(): string | null {
@@ -569,21 +569,12 @@ export class AcpSdkBackend implements AgentBackend {
         }
 
         const response = await withRetry(
-            async () => {
-                const res = await this.transport!.sendRequest('session/load', {
-                    sessionId: config.sessionId,
-                    cwd: config.cwd,
-                    mcpServers: config.mcpServers,
-                    ...(config.meta ? { _meta: config.meta } : {})
-                });
-                const isEmptyResult = res === null
-                    || res === undefined
-                    || (isObject(res) && Object.keys(res).length === 0);
-                if (options?.rejectEmptyResult && isEmptyResult) {
-                    throw new Error('ACP session/load returned empty result (session not found)');
-                }
-                return res;
-            },
+            () => this.transport!.sendRequest('session/load', {
+                sessionId: config.sessionId,
+                cwd: config.cwd,
+                mcpServers: config.mcpServers,
+                ...(config.meta ? { _meta: config.meta } : {})
+            }),
             {
                 ...AcpSdkBackend.INIT_RETRY_OPTIONS,
                 ...(options?.signal ? { signal: options.signal } : {}),
@@ -594,6 +585,11 @@ export class AcpSdkBackend implements AgentBackend {
             }
         );
 
+        if (options?.rejectEmptyResult) {
+            if (response === null) throw new AcpEmptyLoadResultError();
+            if (!isObject(response) || Array.isArray(response)) throw new Error('Invalid ACP session/load result');
+            if (Object.keys(response).length === 0) throw new AcpEmptyLoadResultError();
+        }
         const loadedSessionId = isObject(response) ? asString(response.sessionId) : null;
         const sessionId = loadedSessionId ?? config.sessionId;
         this.setActiveSessionId(sessionId);
@@ -1214,12 +1210,14 @@ export class AcpSdkBackend implements AgentBackend {
     private settlePendingElicitations(sessionId?: string): void {
         for (const pending of Array.from(this.pendingElicitations)) {
             if (sessionId === undefined || pending.sessionId === sessionId) {
-                pending.settle({ action: 'cancel' });
+                pending.cancelLocally(sessionId === undefined
+                    ? ACP_REQUEST_ABORT_REASON.connectionClosed
+                    : ACP_REQUEST_ABORT_REASON.locallyCancelled);
             }
         }
     }
 
-    private async handleElicitationRequest(params: unknown): Promise<FormElicitationResponse> {
+    private async handleElicitationRequest(params: unknown, signal?: AbortSignal): Promise<FormElicitationResponse> {
         const cancel: FormElicitationResponse = { action: 'cancel' };
         if (!isObject(params) || params.mode !== 'form' || !this.formElicitationHandler) {
             return cancel;
@@ -1234,21 +1232,32 @@ export class AcpSdkBackend implements AgentBackend {
             ? this.resolveToolCallLifetimeId(agentToolCallId, 'request', sessionId)
             : null;
         const requestId = toolCallId ? this.toolCallLifetimes.allocateRequestId(toolCallId) : null;
+        const localCancellation = this.options.flavor === 'opencode' ? new AbortController() : undefined;
+        // A local cancellation still needs to send a reply over ACP. Only the
+        // downstream form handler sees the combined signal.
+        const formSignal = localCancellation
+            ? signal ? AbortSignal.any([signal, localCancellation.signal]) : localCancellation.signal
+            : signal;
         const request: FormElicitationRequest = {
             sessionId,
             ...(toolCallId && requestId ? { toolCallId, requestId } : {}),
             message: asString(params.message) ?? '',
-            requestedSchema: params.requestedSchema
+            requestedSchema: params.requestedSchema,
+            ...(formSignal ? { signal: formSignal } : {})
         };
 
         return await new Promise<FormElicitationResponse>((resolve) => {
             const pending: PendingElicitation = {
                 sessionId,
                 settle: (response) => {
-                    this.pendingElicitations.delete(pending);
+                    if (!this.pendingElicitations.delete(pending)) return;
                     if (requestId) this.liveRequestIds.delete(requestId);
                     if (toolCallId) this.toolCallLifetimes.settleRequest(toolCallId);
                     resolve(response);
+                },
+                cancelLocally: (reason) => {
+                    pending.settle(cancel);
+                    localCancellation?.abort(reason);
                 }
             };
             this.pendingElicitations.add(pending);
@@ -1394,7 +1403,7 @@ export class AcpSdkBackend implements AgentBackend {
         });
     }
 
-    async disconnect(options?: { waitForTransport?: boolean; requireProcessExit?: boolean }): Promise<void> {
+    async disconnect(options?: { waitForTransport?: boolean }): Promise<void> {
         if (options?.waitForTransport) {
             this.initializeRetryAbort?.abort();
             if (!this.transport) {
@@ -1438,9 +1447,6 @@ export class AcpSdkBackend implements AgentBackend {
             // (kill unverified, close threw, or this process dies first) the
             // record stays for a restore.
             this.settleToolCallLifetimeRecord(recordSessionId, agentEnded);
-        }
-        if (options?.requireProcessExit && !agentEnded) {
-            throw new Error('ACP process exit was not confirmed');
         }
     }
 

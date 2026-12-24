@@ -1,7 +1,7 @@
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
-import { TRUNCATE_STRING_LIMIT, truncateOversizedMessageContent } from '@hapi/protocol/localTranscript'
+import { TRUNCATE_MARKER, TRUNCATE_STRING_LIMIT, truncateOversizedMessageContent } from '@hapi/protocol/localTranscript'
 
-export { TRUNCATE_STRING_LIMIT, truncateOversizedMessageContent }
+export { TRUNCATE_MARKER, TRUNCATE_STRING_LIMIT, truncateOversizedMessageContent }
 
 /** JSON payloads at or above this many chars are stored zstd-compressed (BLOB).
  *  Below it the plaintext JSON is kept: zstd gains little on tiny strings and

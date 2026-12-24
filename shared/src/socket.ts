@@ -235,7 +235,8 @@ export type MachineUpdateStateAck = {
 
 export interface ServerToClientEvents {
     update: (data: Update, ack?: (response: CancelQueuedMessageAck & { accepted?: boolean }) => void) => void
-    'rpc-request': (data: { method: string; params: string }, callback: (response: string) => void) => void
+    'rpc-request': (data: { method: string; params: string; requestId?: string }, callback: (response: string) => void) => void
+    'rpc-cancel': (data: { requestId: string }) => void
     'terminal:open': (data: TerminalOpenPayload) => void
     'terminal:write': (data: TerminalWritePayload) => void
     'terminal:resize': (data: TerminalResizePayload) => void
@@ -256,7 +257,10 @@ export interface ClientToServerEvents {
     // own origin time (e.g. a Claude transcript entry's timestamp). Currently
     // only honored by the hub for agent messages (no localId) — see
     // messages.ts addMessage. Absent -> hub falls back to Date.now().
-    message: (data: { sid: string; message: unknown; localId?: string; createdAt?: number }) => void
+    // legacyGeneratedImageId: optional pre-PR memory-only generated-image ID
+    // so replay can compare-and-swap a legacy transcript reference to its
+    // content-addressed snapshot ID without rebinding already-migrated rows.
+    message: (data: { sid: string; message: unknown; localId?: string; createdAt?: number; legacyGeneratedImageId?: string }) => void
     'session-alive': (data: {
         sid: string
         time: number
@@ -286,11 +290,18 @@ export interface ClientToServerEvents {
         processStartMarker?: string
         time: number
     }) => void
-    'messages-consumed': (data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean }) => void
+    'messages-consumed': (
+        data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean; maintenance?: boolean; claimId?: string },
+        ack?: (response: { ok: boolean }) => void
+    ) => void
     'messages-indeterminate': (data: { sid: string; localIds: string[] }) => void
+    'messages-not-dispatched': (data: { sid: string; localIds: string[]; action: 'cancel' | 'hold'; claimId?: string }) => void
     /** Native shared-engine queue projection. null = positively acknowledged removal. */
     'native-queue-message': (data: { sid: string; localId: string; text: string | null }) => void
-    'messages-steer-state': (data: { sid: string; localIds: string[]; state: 'queued' | 'dispatching' }, cb: (response: { ok: boolean }) => void) => void
+    'messages-steer-state': (
+        data: { sid: string; localIds: string[]; state: 'queued' | 'dispatching'; claimId?: string },
+        cb: (response: { ok: boolean; queuedLocalIds?: string[] }) => void
+    ) => void
     'update-metadata': (data: { sid: string; expectedVersion: number; metadata: unknown }, cb: (answer: UpdateMetadataAck) => void) => void
     'update-state': (data: { sid: string; expectedVersion: number; agentState: unknown | null }, cb: (answer: UpdateStateAck) => void) => void
     'machine-alive': (data: { machineId: string; time: number; health?: unknown }) => void

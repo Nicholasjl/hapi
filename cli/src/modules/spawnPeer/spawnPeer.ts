@@ -15,7 +15,8 @@
 import { existsSync, statSync } from 'node:fs'
 import { posix, resolve as resolvePath, win32 } from 'node:path'
 import axios, { type AxiosInstance } from 'axios'
-import { isObject, SESSION_NAME_MAX_LENGTH } from '@hapi/protocol'
+import { RunnerStateSchema } from '@hapi/protocol/schemas'
+import { isObject, resolveHapiYoloPermissionMode, SESSION_NAME_MAX_LENGTH } from '@hapi/protocol'
 import {
     CREATABLE_AGENT_FLAVORS,
     getPermissionModesForFlavor,
@@ -38,6 +39,7 @@ import { isPeerToolsDisabled } from '@/modules/common/peerTools'
 import { getAuthToken } from '@/api/auth'
 import { buildHubRequestHeaders } from '@/api/hubExtraHeaders'
 import { readSettings } from '@/persistence'
+import { terminalText } from '@/modules/sessionJob/formatJobLine'
 import {
     PingPeerError,
     extractInspectMessageSnippet,
@@ -77,7 +79,6 @@ export class SpawnPeerError extends Error {
 export type SpawnPeerOptions = {
     directory: string
     message: string
-    signal?: AbortSignal
     name?: string
     agent?: AgentFlavor
     model?: string
@@ -231,6 +232,29 @@ async function exchangeJwt(
             `failed to exchange access token for JWT (${error instanceof Error ? error.message : String(error)}). Hub URL: ${apiUrl}. ${AUTH_RECOVERY_HINT}`
         )
     }
+}
+
+const RPC_TIMEOUT_MESSAGE = 'operation has timed out'
+
+const spawnDiagnosticsSchema = RunnerStateSchema.pick({ lastSpawnError: true })
+
+async function withRunnerDiagnostic(
+    message: string,
+    apiUrl: string,
+    jwt: string,
+    http: AxiosInstance,
+    machineId: string
+): Promise<string> {
+    const machines = await fetchHubMachines(apiUrl, jwt, http).catch(() => [])
+    const machine = machines.find(entry => entry?.id === machineId)
+    if (!machine || !('runnerState' in machine)) return message
+
+    const state = spawnDiagnosticsSchema.safeParse(machine.runnerState)
+    const failure = state.success ? state.data.lastSpawnError : undefined
+    if (!failure) return message
+
+    // The runner stores captured child stderr; strip VT/control sequences before it reaches a terminal.
+    return `${message} (runner's latest spawn error on this machine, may be unrelated to this request: ${terminalText(failure.message)})`
 }
 
 async function fetchHubMachines(
@@ -593,14 +617,20 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
     }, hubDefaults)
 
     // Validate explicit permission against the resolved agent (hub default when
-    // agent is omitted) — not a Claude preview before settings load.
+    // agent is omitted) — not a Claude preview before settings load. `yolo` names
+    // the auto-approve intent; `resolved` already holds the agent's own mode for it.
+    const supportedModes = getPermissionModesForFlavor(resolved.agent)
+    const isYoloAlias = options.permissionMode === 'yolo'
+        && resolveHapiYoloPermissionMode(resolved.agent) !== null
     if (
         options.permissionMode
-        && !getPermissionModesForFlavor(resolved.agent).includes(options.permissionMode)
+        && !isYoloAlias
+        && !supportedModes.includes(options.permissionMode)
     ) {
         throw new SpawnPeerError(
             'bad_args',
-            `permission mode ${options.permissionMode} is not supported by ${resolved.agent}`
+            `permission mode ${options.permissionMode} is not supported by ${resolved.agent} `
+            + (supportedModes.length > 0 ? `(supported: ${supportedModes.join(', ')})` : '(omit the permission mode)')
         )
     }
 
@@ -611,7 +641,7 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
     }
     // Pi/DSH have empty launch-permission catalogs — omit permissionMode so the
     // machine route does not 400 invalid_permission_mode on inherited default.
-    if (getPermissionModesForFlavor(resolved.agent).length > 0) {
+    if (supportedModes.length > 0) {
         spawnBody.permissionMode = resolved.permissionMode
     }
     if (options.worktreeName) {
@@ -634,7 +664,6 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
     }
 
     onProgress?.(`spawning agent=${resolved.agent} permission=${resolved.permissionMode} type=${sessionType} dir=${directory}`)
-    options.signal?.throwIfAborted()
     const spawnResponse = await http.post(
         `${apiUrl}/api/machines/${encodeURIComponent(machineId)}/spawn`,
         spawnBody,
@@ -643,7 +672,18 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
             timeout: 60_000,
             validateStatus: () => true
         }
-    )
+    ).catch(async (error: unknown) => {
+        // Append the runner diagnostic but rethrow the original transport error, so the CLI keeps
+        // its generic-handler exit status (1) for a spawn POST timeout.
+        if (
+            error instanceof Error
+            && isObject(error)
+            && (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT')
+        ) {
+            error.message = await withRunnerDiagnostic(error.message, apiUrl, jwt, http, machineId)
+        }
+        throw error
+    })
     const spawnData = spawnResponse.data as { type?: string; sessionId?: string; message?: string; error?: string } | undefined
     const sessionId = typeof spawnData?.sessionId === 'string' ? spawnData.sessionId : ''
     if (
@@ -652,18 +692,15 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
         || spawnData?.type === 'error'
         || !sessionId
     ) {
-        const detail = spawnData?.message
-            || spawnData?.error
-            || (spawnData?.type === 'success' && !sessionId ? 'spawn returned no sessionId' : `HTTP ${spawnResponse.status}`)
+        // The hub reports its own 30 s RPC timeout as a 200 `error` reply with a bare transport message.
+        const detail = spawnData?.type === 'error' && spawnData.message === RPC_TIMEOUT_MESSAGE
+            ? await withRunnerDiagnostic(RPC_TIMEOUT_MESSAGE, apiUrl, jwt, http, machineId)
+            : spawnData?.message
+                || spawnData?.error
+                || (spawnData?.type === 'success' && !sessionId ? 'spawn returned no sessionId' : `HTTP ${spawnResponse.status}`)
         throw new SpawnPeerError('spawn_failed', `spawn failed: ${detail}`)
     }
     onProgress?.(`spawned ${sessionId}`)
-    const throwIfSpawnCancelled = () => {
-        if (options.signal?.aborted) {
-            throw new SpawnPeerError('send_failed', `Spawn cancelled before remit delivery; left child running - inspect or archive ${sessionId}`)
-        }
-    }
-    throwIfSpawnCancelled()
 
     let renamed = false
     if (requestedName) {
@@ -688,7 +725,6 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
         }
     }
 
-    throwIfSpawnCancelled()
     onProgress?.(`delivering remit (${message.length} chars) via ping-peer path...`)
     let pingResult: { sessionId: string; name: string; localId: string } | undefined
     let deliveryError: unknown
@@ -705,11 +741,9 @@ export async function spawnPeer(options: SpawnPeerOptions): Promise<SpawnPeerRes
             http,
             sleep,
             now,
-            onProgress,
-            signal: options.signal
+            onProgress
         })
     } catch (error) {
-        if (options.signal?.aborted && error === options.signal.reason) throwIfSpawnCancelled()
         deliveryError = error
     }
 

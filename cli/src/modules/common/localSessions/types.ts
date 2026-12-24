@@ -12,6 +12,7 @@ export type LocalSessionSourceListParams = {
     sessionIds: string[] | null
     messageOffset?: number
     maxResponseBytes?: number
+    isSessionWithinWorkspaceRoots?: (session: { cwd?: string | null }) => Promise<boolean>
 }
 
 export type LocalSessionSourceListItem = LocalTranscriptSummary | LocalTranscript

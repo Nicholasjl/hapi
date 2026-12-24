@@ -226,6 +226,13 @@ export class ApiSessionClient extends EventEmitter {
     private confirmedImportedAgyReady = false
     // Replayed on (re)connect: a volatile heartbeat sent while disconnected is dropped (#2053).
     private latestKeepAlive: Omit<Parameters<ClientToServerEvents['session-alive']>[0], 'sid' | 'time'> | null = null
+    /**
+     * Set once session-end is sent. The hub marks a session active on every
+     * session-alive, so nothing may send one afterwards: not a late heartbeat,
+     * and not the reconnect handler, which runs right after socket.io flushes
+     * a session-end buffered while offline.
+     */
+    private sessionEnded = false
     readonly rpcHandlerManager: RpcHandlerManager
     private readonly terminalManager: TerminalManager
     private agentTerminalResize: ((cols: number, rows: number) => void) | null = null
@@ -246,6 +253,11 @@ export class ApiSessionClient extends EventEmitter {
     private agentStateLock = new AsyncLock()
     private metadataLock = new AsyncLock()
     private state: ApiSessionClientState
+    private readonly receiptRetries = new AbortController()
+    private readonly pendingConsumptionReceipts = new Map<string, {
+        promise: Promise<{ ok: boolean } | null>
+        wake: () => void
+    }>()
     private readonly materializer?: ApiSessionClientOptions['materialize']
     private readonly onMaterialized?: ApiSessionClientOptions['onMaterialized']
     private materializationTask: Promise<boolean> | null = null
@@ -311,6 +323,9 @@ export class ApiSessionClient extends EventEmitter {
             this.emit('connection-start')
             this.awaitingMaterializedConnection = false
             this.rpcHandlerManager.onSocketConnect(this.socket)
+            for (const pending of this.pendingConsumptionReceipts.values()) {
+                pending.wake()
+            }
             const isReconnect = this.hasConnectedOnce
             if (isReconnect) {
                 this.needsBackfill = true
@@ -333,6 +348,7 @@ if (isReconnect) {
                 if (this.state === 'active' && this.allowReconnect) this.emit('connected')
             })
             this.hasConnectedOnce = true
+            if (this.sessionEnded) return
             this.socket.emit('session-alive', {
                 sid: this.sessionId,
                 time: Date.now(),
@@ -342,8 +358,12 @@ if (isReconnect) {
             if (isReconnect && this.confirmedImportedAgyReady) this.emitSessionReady()
         })
 
-        this.socket.on('rpc-request', async (data: { method: string; params: string }, callback: (response: string) => void) => {
+        this.socket.on('rpc-request', async (data: { method: string; params: string; requestId?: string }, callback: (response: string) => void) => {
             callback(await this.rpcHandlerManager.handleRequest(data))
+        })
+
+        this.socket.on('rpc-cancel', ({ requestId }) => {
+            this.rpcHandlerManager.cancelRequest(requestId)
         })
 
         this.socket.on('disconnect', (reason) => {
@@ -1123,7 +1143,14 @@ if (isReconnect) {
         await this.backfillInFlight
     }
 
-    sendClaudeSessionMessage(body: RawJSONLines): void {
+    /**
+     * Project a Claude transcript row to the hub.
+     * @param opts.nativeChainIds When true, copy uuid/parentUuid into message
+     *   meta for cold resume (#2853). Only pass for rows read from Claude's
+     *   native JSONL — SDK-converted rows use generated IDs that must not be
+     *   stored as native chain identity.
+     */
+    sendClaudeSessionMessage(body: RawJSONLines, opts?: { nativeChainIds?: boolean }): void {
         let content: MessageContent
         // Preserve transcript time for agent output and genuine local input.
         // Replaying a historical user row must not promote the session as if
@@ -1145,7 +1172,18 @@ if (isReconnect) {
                 },
                 meta: {
                     sentFrom: 'cli',
-                    ...(isTranscriptEcho ? { isTranscriptEcho: true } : {})
+                    ...(isTranscriptEcho ? { isTranscriptEcho: true } : {}),
+                    // Declared on MessageMetaSchema — Zod would strip undeclared keys.
+                    ...(opts?.nativeChainIds === true && typeof body.uuid === 'string'
+                        ? { uuid: body.uuid }
+                        : {}),
+                    ...(opts?.nativeChainIds === true && 'parentUuid' in body
+                        ? {
+                            parentUuid: typeof body.parentUuid === 'string'
+                                ? body.parentUuid
+                                : null
+                        }
+                        : {})
                 }
             }
         } else {
@@ -1222,7 +1260,7 @@ if (isReconnect) {
         void this.materialize()
     }
 
-    sendAgentMessage(body: unknown, localId?: string): void {
+    sendAgentMessage(body: unknown, localId?: string, options?: { legacyGeneratedImageId?: string }): void {
         const content = {
             role: 'agent',
             content: {
@@ -1237,7 +1275,8 @@ if (isReconnect) {
             this.socket.emit('message', {
                 sid: this.sessionId,
                 message: content,
-                localId
+                localId,
+                ...(options?.legacyGeneratedImageId ? { legacyGeneratedImageId: options.legacyGeneratedImageId } : {})
             })
             if (localId) this.socket.emit('messages-consumed', { sid: this.sessionId, localIds: [localId] })
         })
@@ -1249,6 +1288,8 @@ if (isReconnect) {
     } | {
         type: 'message'
         message: string
+        /** Pi extension custom message: web renders a labelled card; older web shows plain text. */
+        customType?: string
     } | {
         type: 'error'
         message: string
@@ -1386,7 +1427,7 @@ if (isReconnect) {
         }
     ): void {
         this.latestKeepAlive = { thinking, mode, ...(runtime ?? {}) }
-        if (this.state !== 'active' || !this.socket.connected) {
+        if (this.sessionEnded || this.state !== 'active' || !this.socket.connected) {
             return
         }
         this.socket.volatile.emit('session-alive', {
@@ -1407,7 +1448,10 @@ if (isReconnect) {
         }, 'droppable')
     }
 
-    emitMessagesConsumed(localIds: string[], options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean }): void {
+    emitMessagesConsumed(
+        localIds: string[],
+        options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean; maintenance?: boolean; claimId?: string }
+    ): Promise<{ ok: boolean } | null> | void {
         if (localIds.length === 0) return
         // `clearQueuedThinkingGrace` is an opt-in signal for the hub to drop
         // the 15s queued-thinking grace immediately. Only synchronous handlers
@@ -1415,12 +1459,10 @@ if (isReconnect) {
         // inside `onUserMessage`) should set it — normal queue drains still
         // need the grace so the spinner doesn't flicker between drain and
         // backend.prompt start.
-        const payload: {
-            sid: string
-            localIds: string[]
-            clearQueuedThinkingGrace?: boolean
-            steered?: boolean
-        } = {
+        // `maintenance` is a separate axis from the grace: it says this
+        // acknowledgement consumed a COMMAND rather than delivering a prompt,
+        // so the hub must not read it as an answer to a blocked report (#1717).
+        const payload: Parameters<ClientToServerEvents['messages-consumed']>[0] = {
             sid: this.sessionId,
             localIds
         }
@@ -1430,23 +1472,95 @@ if (isReconnect) {
         if (options?.steered) {
             payload.steered = true
         }
+        if (options?.maintenance) {
+            payload.maintenance = true
+        }
+        if (options?.claimId) {
+            const claimId = options.claimId
+            const existing = this.pendingConsumptionReceipts.get(claimId)
+            if (existing) {
+                existing.wake()
+                return existing.promise
+            }
+            payload.claimId = claimId
+            let wakeWaiter: (() => void) | null = null
+            const wake = () => { wakeWaiter?.() }
+            const waitForRetry = (delayMs: number) => new Promise<void>((resolve) => {
+                if (this.receiptRetries.signal.aborted) {
+                    resolve()
+                    return
+                }
+                const finish = () => {
+                    clearTimeout(timer)
+                    this.receiptRetries.signal.removeEventListener('abort', finish)
+                    if (wakeWaiter === finish) wakeWaiter = null
+                    resolve()
+                }
+                wakeWaiter = finish
+                const timer = setTimeout(finish, delayMs)
+                timer.unref?.()
+                this.receiptRetries.signal.addEventListener('abort', finish, { once: true })
+            })
+            const promise = (async (): Promise<{ ok: boolean } | null> => {
+                let attempt = 0
+                try {
+                    while (!this.receiptRetries.signal.aborted) {
+                        try {
+                            if (!this.socket.connected) {
+                                throw new Error('Waiting for hub connection')
+                            }
+                            const ack = await this.socket.timeout(1500).emitWithAck('messages-consumed', payload)
+                            if (ack && typeof ack.ok === 'boolean') {
+                                if (!ack.ok) {
+                                    logger.warn('[API] Hub rejected consumption receipt')
+                                }
+                                return { ok: ack.ok }
+                            }
+                            throw new Error('Missing consumption receipt acknowledgement')
+                        } catch (error) {
+                            if (this.receiptRetries.signal.aborted) return null
+                            attempt++
+                            const delayMs = Math.min(500 * Math.pow(2, attempt - 1), 5000)
+                            logger.debug('[API] Retrying consumption receipt', { attempt, delayMs, error })
+                            await waitForRetry(delayMs)
+                        }
+                    }
+                    return null
+                } finally {
+                    this.pendingConsumptionReceipts.delete(claimId)
+                }
+            })()
+            this.pendingConsumptionReceipts.set(claimId, { promise, wake })
+            return promise
+        }
         this.emitOrQueue(() => this.socket.emit('messages-consumed', payload))
     }
 
     /** Persist the durable pre-dispatch/restore state with a hub ACK. */
     async setSteerDeliveryState(localIds: string[], state: 'queued' | 'dispatching'): Promise<boolean> {
-        if (localIds.length === 0 || this.state !== 'active') return false
+        return (await this.setMessageDeliveryState(localIds, state))?.ok === true
+    }
+
+    async setMessageDeliveryState(
+        localIds: string[], state: 'queued' | 'dispatching', claimId?: string
+    ): Promise<{ ok: boolean; queuedLocalIds?: string[] } | null> {
+        if (localIds.length === 0 || this.state !== 'active' || (claimId && !this.socket.connected)) return null
         try {
-            const response = await this.socket.timeout(5_000).emitWithAck('messages-steer-state', {
+            return await this.socket.timeout(claimId ? 1500 : 5_000).emitWithAck('messages-steer-state', {
                 sid: this.sessionId,
                 localIds,
-                state
+                state,
+                ...(claimId ? { claimId } : {})
             })
-            return response?.ok === true
         } catch (error) {
-            logger.debug('[API] Failed to persist steer delivery state', error)
-            return false
+            logger.debug('[API] Failed to persist message delivery state', error)
+            return null
         }
+    }
+
+    emitMessagesNotDispatched(localIds: string[], action: 'cancel' | 'hold', claimId?: string): void {
+        if (localIds.length === 0) return
+        this.emitOrQueue(() => this.socket.emit('messages-not-dispatched', { sid: this.sessionId, localIds, action, claimId }))
     }
 
     /** Persist a steer whose transport completed ambiguously; no consumed ACK. */
@@ -1464,6 +1578,7 @@ if (isReconnect) {
             if (options?.preserveUploads) preserveUploadDirOnExit(this.sessionId)
             else void cleanupUploadDir(this.sessionId)
         }
+        this.sessionEnded = true
         this.emitOrQueue(() => {
             this.socket.emit('session-end', { sid: this.sessionId, time: Date.now(), reason })
         })
@@ -1786,6 +1901,7 @@ if (isReconnect) {
             return
         }
         this.state = 'closed'
+        this.receiptRetries.abort()
         this.materializationAbortController?.abort()
         this.materializationAbortController = null
         this.materializationRetryAbortController?.abort()

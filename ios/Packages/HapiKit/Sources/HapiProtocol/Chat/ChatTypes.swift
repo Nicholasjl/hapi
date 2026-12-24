@@ -327,6 +327,7 @@ public struct ToolPermission: Equatable, Sendable {
     public var createdAt: Int?
     public var completedAt: Int?
     public var presentKeys: PresentKeys
+    public var approvalOptions: [String]?
 
     public init(
         id: String,
@@ -339,7 +340,8 @@ public struct ToolPermission: Equatable, Sendable {
         date: Double? = nil,
         createdAt: Int? = nil,
         completedAt: Int? = nil,
-        presentKeys: PresentKeys = []
+        presentKeys: PresentKeys = [],
+        approvalOptions: [String]? = nil
     ) {
         self.id = id
         self.status = status
@@ -352,6 +354,7 @@ public struct ToolPermission: Equatable, Sendable {
         self.createdAt = createdAt
         self.completedAt = completedAt
         self.presentKeys = presentKeys
+        self.approvalOptions = approvalOptions
     }
 
     /// JS `{ ...base, ...seed }`: the seed's value wins for every key the
@@ -368,6 +371,7 @@ public struct ToolPermission: Equatable, Sendable {
         if !seed.presentKeys.contains(.date) { merged.date = base.date }
         if !seed.presentKeys.contains(.createdAt) { merged.createdAt = base.createdAt }
         if !seed.presentKeys.contains(.completedAt) { merged.completedAt = base.completedAt }
+        if seed.approvalOptions == nil { merged.approvalOptions = base.approvalOptions }
         merged.presentKeys = base.presentKeys.union(seed.presentKeys)
         return merged
     }
@@ -463,6 +467,34 @@ public struct GeneratedImageContent: Equatable, Sendable {
         self.uuid = uuid
         self.parentUUID = parentUUID
         self.source = source
+    }
+}
+
+/// Port of web `DisplayLinkItem` / shared `DisplayLink`.
+public struct DisplayLinkItem: Equatable, Sendable {
+    public var href: String
+    public var title: String?
+
+    public init(href: String, title: String? = nil) {
+        self.href = href
+        self.title = title
+    }
+}
+
+/// Port of `DisplayLinksContent` (normalizeAgent display-links agent content).
+public struct DisplayLinksContent: Equatable, Sendable {
+    public var urls: [DisplayLinkItem]
+    public var uuid: String
+    public var parentUUID: String?
+
+    public init(
+        urls: [DisplayLinkItem],
+        uuid: String,
+        parentUUID: String? = nil
+    ) {
+        self.urls = urls
+        self.uuid = uuid
+        self.parentUUID = parentUUID
     }
 }
 
@@ -583,6 +615,7 @@ public enum NormalizedAgentContent: Equatable, Sendable {
     case toolCall(ToolUseContent)
     case toolResult(ToolResultContent)
     case generatedImage(GeneratedImageContent)
+    case displayLinks(DisplayLinksContent)
     case codexReview(review: CodexReview, uuid: String, parentUUID: String?)
     case summary(String)
     case sidechain(SidechainContent)
@@ -620,6 +653,7 @@ public enum NormalizedAgentContent: Equatable, Sendable {
         case .toolCall(let value): return value.uuid
         case .toolResult(let value): return value.uuid
         case .generatedImage(let value): return value.uuid
+        case .displayLinks(let value): return value.uuid
         case .codexReview(_, let uuid, _): return uuid
         case .summary: return nil
         case .sidechain(let value): return value.uuid
@@ -632,6 +666,7 @@ public enum NormalizedAgentContent: Equatable, Sendable {
         case .toolCall(let value): return value.parentUUID
         case .toolResult(let value): return value.parentUUID
         case .generatedImage(let value): return value.parentUUID
+        case .displayLinks(let value): return value.parentUUID
         case .codexReview(_, _, let parentUUID): return parentUUID
         case .summary: return nil
         case .sidechain(let value): return value.parentUUID
@@ -865,6 +900,31 @@ public struct GeneratedImageBlock: Equatable, Sendable {
     public var meta: JSONValue?
 }
 
+public struct DisplayLinksBlock: Equatable, Sendable {
+    public var id: String
+    public var localId: String?
+    public var createdAt: Int
+    public var invokedAt: Int?
+    public var urls: [DisplayLinkItem]
+    public var meta: JSONValue?
+
+    public init(
+        id: String,
+        localId: String? = nil,
+        createdAt: Int,
+        invokedAt: Int? = nil,
+        urls: [DisplayLinkItem],
+        meta: JSONValue? = nil
+    ) {
+        self.id = id
+        self.localId = localId
+        self.createdAt = createdAt
+        self.invokedAt = invokedAt
+        self.urls = urls
+        self.meta = meta
+    }
+}
+
 public struct AgentEventBlock: Equatable, Sendable {
     public var id: String
     public var createdAt: Int
@@ -896,6 +956,7 @@ public enum ChatBlock: Equatable, Sendable {
     case cliOutput(CliOutputBlock)
     case toolCall(ToolCallBlock)
     case generatedImage(GeneratedImageBlock)
+    case displayLinks(DisplayLinksBlock)
     case agentEvent(AgentEventBlock)
 
     /// The TS `kind` discriminator string.
@@ -908,6 +969,7 @@ public enum ChatBlock: Equatable, Sendable {
         case .cliOutput: return "cli-output"
         case .toolCall: return "tool-call"
         case .generatedImage: return "generated-image"
+        case .displayLinks: return "display-links"
         case .agentEvent: return "agent-event"
         }
     }
@@ -921,6 +983,7 @@ public enum ChatBlock: Equatable, Sendable {
         case .cliOutput(let block): return block.id
         case .toolCall(let block): return block.id
         case .generatedImage(let block): return block.id
+        case .displayLinks(let block): return block.id
         case .agentEvent(let block): return block.id
         }
     }
@@ -934,6 +997,7 @@ public enum ChatBlock: Equatable, Sendable {
         case .cliOutput(let block): return block.createdAt
         case .toolCall(let block): return block.createdAt
         case .generatedImage(let block): return block.createdAt
+        case .displayLinks(let block): return block.createdAt
         case .agentEvent(let block): return block.createdAt
         }
     }
@@ -947,6 +1011,7 @@ public enum ChatBlock: Equatable, Sendable {
         case .cliOutput(let block): return block.invokedAt
         case .toolCall(let block): return block.invokedAt
         case .generatedImage(let block): return block.invokedAt
+        case .displayLinks(let block): return block.invokedAt
         case .agentEvent(let block): return block.invokedAt
         }
     }

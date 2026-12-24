@@ -1461,7 +1461,7 @@ describe('NewSession launch preferences', () => {
         expect(mocks.spawnSession).not.toHaveBeenCalled()
     })
 
-    it('imports the selected AGY history with launch settings before reopening, and reopens continuedInHapi sessions directly', async () => {
+    it('sends only history identity to importAgySessions and passes settings on reopen for first continuation, continuedInHapi, and 404 fallback', async () => {
         savePreferredAgent('agy')
         mocks.agyModels = [
             { modelId: 'gemini-3.6-flash-low', name: 'Gemini 3.6 Flash (Low)' },
@@ -1516,22 +1516,25 @@ describe('NewSession launch preferences', () => {
                 initialDirectory="C:\\repo"
                 onSuccess={mocks.onSuccess}
                 onCancel={() => {}}
-            />,
-            { models: { agy: 'gemini-3.6-flash-high' } }
+            />
         )
 
-        fireEvent.click(screen.getByTestId('permission-mode-plan'))
         fireEvent.click(screen.getByRole('button', { name: 'agyImport.inline.choose' }))
         await waitFor(() => expect(screen.getByTestId('select-agy-history')).toBeEnabled())
         fireEvent.click(screen.getByTestId('select-agy-history'))
         await waitFor(() => expect(screen.getByTestId('create')).toBeEnabled())
+        fireEvent.change(screen.getByTestId('agy-model-select'), { target: { value: 'gemini-3.6-flash' } })
+        fireEvent.change(screen.getByTestId('agy-effort-options'), { target: { value: 'high' } })
+        fireEvent.click(screen.getByTestId('permission-mode-plan'))
         fireEvent.click(screen.getByTestId('create'))
 
         await waitFor(() => expect(mocks.onSuccess).toHaveBeenCalledWith('hapi-agy-1'))
         expect(agyApi.importAgySessions).toHaveBeenCalledWith({
             sessionIds: ['agy-native-1'],
             cwd: 'C:\\repo',
-            machineId: 'machine-1',
+            machineId: 'machine-1'
+        })
+        expect(agyApi.reopenSession).toHaveBeenCalledWith('hapi-agy-1', {
             model: 'gemini-3.6-flash',
             effort: 'high',
             permissionMode: 'plan'
@@ -1539,7 +1542,7 @@ describe('NewSession launch preferences', () => {
         expect(calls).toEqual(['import', 'reopen'])
         expect(mocks.spawnSession).not.toHaveBeenCalled()
 
-        // Now select the session already continued in HAPI -> direct reopenSession with launch config, no re-import!
+        // Already continued in HAPI -> direct reopenSession with launch config, no re-import.
         calls.length = 0
         mocks.onSuccess.mockReset()
         mocks.agyDialogSelection = ['agy-continued']
@@ -1557,7 +1560,7 @@ describe('NewSession launch preferences', () => {
             permissionMode: 'plan'
         })
 
-        // If the HAPI session was deleted concurrently (404), fall back to importAgySessions + reopenSession!
+        // 404 fallback -> importAgySessions sends only identity/workspace/machine; reopenSession carries settings.
         calls.length = 0
         mocks.onSuccess.mockReset()
         ;(agyApi.reopenSession as ReturnType<typeof vi.fn>)
@@ -1587,6 +1590,16 @@ describe('NewSession launch preferences', () => {
         fireEvent.click(screen.getByTestId('create'))
         await waitFor(() => expect(mocks.onSuccess).toHaveBeenCalledWith('hapi-agy-recreated'))
         expect(calls).toEqual(['import-fallback', 'reopen-fallback'])
+        expect(agyApi.importAgySessions).toHaveBeenLastCalledWith({
+            sessionIds: ['agy-continued'],
+            cwd: 'C:\\repo',
+            machineId: 'machine-1'
+        })
+        expect(agyApi.reopenSession).toHaveBeenLastCalledWith('hapi-agy-recreated', {
+            model: 'gemini-3.6-flash',
+            effort: 'high',
+            permissionMode: 'plan'
+        })
     })
 
     it('blocks single-session Antigravity continue when acpResumeSupported is false while allowing bulk archive import', async () => {
@@ -1632,7 +1645,6 @@ describe('NewSession launch preferences', () => {
             expect(screen.getByTestId('create')).toBeDisabled()
         })
 
-        // Bulk archive import of >= 2 sessions remains allowed even when acpResumeSupported is false.
         mocks.agyDialogSelection = ['agy-legacy-1', 'agy-legacy-2']
         fireEvent.click(screen.getByRole('button', { name: 'agyImport.inline.choose' }))
         await waitFor(() => expect(screen.getByTestId('select-agy-history')).toBeEnabled())
@@ -1701,12 +1713,12 @@ describe('NewSession launch preferences', () => {
         fireEvent.click(screen.getByTestId('create'))
         await waitFor(() => expect(mocks.onSuccess).toHaveBeenCalledWith('hapi-agy-saved'))
         expect(mocks.checkPathsExists).toHaveBeenCalledWith(['C:\\saved-proj-a'])
-        expect(agyApi.importAgySessions).toHaveBeenCalledWith(expect.objectContaining({
+        expect(agyApi.importAgySessions).toHaveBeenCalledWith({
             sessionIds: ['agy-transcript-only'],
-            cwd: 'C:\\saved-proj-a'
-        }))
+            cwd: 'C:\\saved-proj-a',
+            machineId: 'machine-1'
+        })
 
-        // Runner replacement clears the selection.
         view.rerender(form({ ...machine, id: 'replacement' }))
         await waitFor(() => expect(screen.queryByRole('button', { name: 'agyImport.inline.clear' })).toBeNull())
     })

@@ -160,7 +160,11 @@ export function agyQuestionContent(
 
 /** agy's ask_question tool call (titled "Run ask_question"), as the question card. */
 export function asQuestionCard(message: AgentMessage): { message: AgentMessage; shownLabels: string[][] | null } {
-    if (message.type !== 'tool_call' || !/\bask_question\b/.test(message.name)) return { message, shownLabels: null };
+    if (
+        message.type !== 'tool_call'
+        || message.nativeName === 'run_command'
+        || !/\bask_question\b/.test(message.name)
+    ) return { message, shownLabels: null };
     const input = questionCardInputFromToolCall(message.input);
     if (!input) return { message, shownLabels: null };
     return {

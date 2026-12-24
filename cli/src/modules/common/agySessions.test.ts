@@ -1,8 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AGY_BACKGROUND_COMMAND_RESULT } from '@hapi/protocol/localTranscript'
-import { isAgyTranscriptStepSettled } from './agySessions'
+import { readAgyTranscriptStepsAfter } from '../../agy/agyReactiveWakeup'
+import {
+    isAgyTranscriptStepSettled,
+    listLocalAgySessionSummaries,
+    listLocalAgySessionsWithMessagesByIds
+} from './agySessions'
 
 // Mirror opencodeSessions.test.ts: production lazy-imports bun:sqlite under
 // Bun, so these tests execute agySessions inside a real `bun` subprocess
@@ -724,5 +731,280 @@ describe('agySessions reader', () => {
             truncated_fields: ['content'],
             content: 'clipped'
         })).toBe(false)
+    })
+
+    it('rejects malformed rows on fresh import reads while keeping incremental wakeup reads tolerant', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'hapi-agy-malformed-'))
+        try {
+            const sessionId = 'conv-malformed'
+            const logsDir = join(root, 'brain', sessionId, '.system_generated', 'logs')
+            mkdirSync(logsDir, { recursive: true })
+            writeFileSync(
+                join(logsDir, 'transcript.jsonl'),
+                [
+                    JSON.stringify({
+                        step_index: 0,
+                        source: 'USER_EXPLICIT',
+                        type: 'USER_INPUT',
+                        status: 'DONE',
+                        content: '<USER_REQUEST>\nhello\n</USER_REQUEST>'
+                    }),
+                    '{not valid json',
+                    JSON.stringify({
+                        step_index: 2,
+                        source: 'MODEL',
+                        type: 'PLANNER_RESPONSE',
+                        status: 'DONE',
+                        content: 'world'
+                    })
+                ].join('\n') + '\n'
+            )
+
+            const imported = await listLocalAgySessionsWithMessagesByIds(new Set([sessionId]), {
+                appDataDir: root,
+                opener: async () => null
+            })
+            expect(imported).toHaveLength(1)
+            expect(imported[0]?.importError).toContain('malformed step row')
+
+            // Incremental wakeup reads remain tolerant and still return valid steps.
+            const incremental = readAgyTranscriptStepsAfter(join(root, 'brain'), sessionId, -1)
+            expect(incremental.map((step) => step.step_index)).toEqual([0, 2])
+        } finally {
+            rmSync(root, { recursive: true, force: true })
+        }
+    })
+
+    it('rejects syntactically valid rows with corrupted step payloads on fresh import reads', async () => {
+        const cases: Array<{ name: string; badRow: Record<string, unknown> }> = [
+            {
+                name: 'USER_INPUT numeric content',
+                badRow: { step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 123 }
+            },
+            {
+                name: 'SYSTEM_MESSAGE object content',
+                badRow: { step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: { text: 'bad' } }
+            },
+            {
+                name: 'PLANNER_RESPONSE non-array tool_calls',
+                badRow: { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: 'oops' }
+            },
+            {
+                name: 'PLANNER_RESPONSE tool_call missing valid name',
+                badRow: { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 42, args: {} }] }
+            },
+            {
+                name: 'PLANNER_RESPONSE tool_call non-object args',
+                badRow: { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: 'bad' }] }
+            },
+            {
+                name: 'MODEL action numeric content',
+                badRow: { step_index: 1, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 99 }
+            }
+        ]
+
+        const root = mkdtempSync(join(tmpdir(), 'hapi-agy-bad-payload-'))
+        try {
+            for (let i = 0; i < cases.length; i += 1) {
+                const sessionId = `conv-bad-payload-${i}`
+                const logsDir = join(root, 'brain', sessionId, '.system_generated', 'logs')
+                mkdirSync(logsDir, { recursive: true })
+                writeFileSync(
+                    join(logsDir, 'transcript.jsonl'),
+                    [
+                        JSON.stringify({
+                            step_index: 0,
+                            source: 'USER_EXPLICIT',
+                            type: 'USER_INPUT',
+                            status: 'DONE',
+                            content: '<USER_REQUEST>\nvalid\n</USER_REQUEST>'
+                        }),
+                        JSON.stringify(cases[i]!.badRow),
+                        JSON.stringify({
+                            step_index: 2,
+                            source: 'MODEL',
+                            type: 'PLANNER_RESPONSE',
+                            status: 'DONE',
+                            content: 'after'
+                        })
+                    ].join('\n') + '\n'
+                )
+
+                const imported = await listLocalAgySessionsWithMessagesByIds(new Set([sessionId]), {
+                    appDataDir: root,
+                    opener: async () => null
+                })
+                expect(imported[0]?.importError, cases[i]!.name).toContain('malformed step row')
+
+                // Incremental wakeup reads remain tolerant.
+                const incremental = readAgyTranscriptStepsAfter(join(root, 'brain'), sessionId, -1)
+                expect(incremental.map((step) => step.step_index), cases[i]!.name).toEqual([0, 1, 2])
+            }
+        } finally {
+            rmSync(root, { recursive: true, force: true })
+        }
+    })
+
+    it('emits a terminal stopped tool_result with a stable anchor when manage_task kills a background command', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'hapi-agy-bg-kill-'))
+        try {
+            const sessionId = 'conv-bg-kill'
+            const logsDir = join(root, 'brain', sessionId, '.system_generated', 'logs')
+            mkdirSync(logsDir, { recursive: true })
+            writeFileSync(
+                join(logsDir, 'transcript.jsonl'),
+                [
+                    {
+                        step_index: 0,
+                        source: 'USER_EXPLICIT',
+                        type: 'USER_INPUT',
+                        status: 'DONE',
+                        created_at: '2026-12-08T01:00:00Z',
+                        content: '<USER_REQUEST>\nstart and stop server\n</USER_REQUEST>'
+                    },
+                    {
+                        step_index: 1,
+                        source: 'MODEL',
+                        type: 'PLANNER_RESPONSE',
+                        status: 'DONE',
+                        created_at: '2026-12-08T01:00:01Z',
+                        tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 60"', Cwd: '"/tmp/repo"' } }]
+                    },
+                    {
+                        step_index: 2,
+                        source: 'MODEL',
+                        type: 'RUN_COMMAND',
+                        status: 'RUNNING',
+                        created_at: '2026-12-08T01:00:02Z',
+                        content: `Tool is running as a background task with task id: ${sessionId}/task-1`
+                    },
+                    {
+                        step_index: 3,
+                        source: 'MODEL',
+                        type: 'PLANNER_RESPONSE',
+                        status: 'DONE',
+                        created_at: '2026-12-08T01:00:03Z',
+                        tool_calls: [{ name: 'manage_task', args: { Action: '"kill"', TaskId: '"task-1"' } }]
+                    },
+                    {
+                        step_index: 4,
+                        source: 'MODEL',
+                        type: 'MANAGE_TASK',
+                        status: 'DONE',
+                        created_at: '2026-12-08T01:00:04Z',
+                        content: 'Killed task-1'
+                    }
+                ].map((row) => JSON.stringify(row)).join('\n') + '\n'
+            )
+
+            const first = (await listLocalAgySessionsWithMessagesByIds(new Set([sessionId]), {
+                appDataDir: root,
+                opener: async () => null
+            }))[0]!
+            const second = (await listLocalAgySessionsWithMessagesByIds(new Set([sessionId]), {
+                appDataDir: root,
+                opener: async () => null
+            }))[0]!
+
+            expect(first.importError).toBeUndefined()
+            expect(first.messages).toEqual(second.messages)
+
+            const killedResult = first.messages.find((message) => message.anchor === 'step:4:killed')
+            expect(killedResult).toMatchObject({
+                localId: `agy:${sessionId}:step:4:killed`,
+                anchor: 'step:4:killed',
+                content: {
+                    role: 'agent',
+                    content: {
+                        type: 'codex',
+                        data: {
+                            type: 'tool-call-result',
+                            callId: `agy-wakeup-${sessionId}-1-0`,
+                            output: { stdout: 'Background task stopped.' },
+                            is_error: false
+                        }
+                    }
+                }
+            })
+        } finally {
+            rmSync(root, { recursive: true, force: true })
+        }
+    })
+
+    it('applies workspace-root filtering before enforcing the discovery limit in both SQLite and fallback modes', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'hapi-agy-limit-'))
+        try {
+            const mkTranscript = (id: string, mtimeMs?: number) => {
+                const logsDir = join(root, 'brain', id, '.system_generated', 'logs')
+                mkdirSync(logsDir, { recursive: true })
+                const file = join(logsDir, 'transcript.jsonl')
+                writeFileSync(
+                    file,
+                    JSON.stringify({
+                        step_index: 0,
+                        source: 'USER_EXPLICIT',
+                        type: 'USER_INPUT',
+                        status: 'DONE',
+                        content: `<USER_REQUEST>\n${id}\n</USER_REQUEST>`
+                    }) + '\n'
+                )
+                return file
+            }
+
+            mkTranscript('conv-disallowed-1')
+            mkTranscript('conv-disallowed-2')
+            mkTranscript('conv-allowed-old')
+
+            const sqliteRows = [
+                {
+                    conversation_id: 'conv-disallowed-1',
+                    title: 'Disallowed 1',
+                    preview: 'nope',
+                    step_count: 1,
+                    last_modified_time: '2026-12-08T03:00:00Z',
+                    workspace_uris: JSON.stringify(['file:///outside/1'])
+                },
+                {
+                    conversation_id: 'conv-disallowed-2',
+                    title: 'Disallowed 2',
+                    preview: 'nope',
+                    step_count: 1,
+                    last_modified_time: '2026-12-08T02:00:00Z',
+                    workspace_uris: JSON.stringify(['file:///outside/2'])
+                },
+                {
+                    conversation_id: 'conv-allowed-old',
+                    title: 'Allowed older',
+                    preview: 'yes',
+                    step_count: 1,
+                    last_modified_time: '2026-12-08T01:00:00Z',
+                    workspace_uris: JSON.stringify(['file:///allowed/project'])
+                }
+            ]
+
+            const filtered = await listLocalAgySessionSummaries({
+                appDataDir: root,
+                limit: 1,
+                opener: async () => ({
+                    query: (sql: string) => ({
+                        all: () => sql.includes('sqlite_master') ? [{ name: 'conversation_summaries' }] : sqliteRows
+                    }),
+                    close: () => {}
+                }),
+                isWithinWorkspaceRoots: async (session) => session.cwd === '/allowed/project'
+            })
+            expect(filtered.map((item) => item.id)).toEqual(['conv-allowed-old'])
+
+            // Fallback mode also rejects unverified null-cwd transcripts before filling the limit.
+            const fallbackFiltered = await listLocalAgySessionSummaries({
+                appDataDir: root,
+                limit: 1,
+                opener: async () => null,
+                isWithinWorkspaceRoots: async (session) => Boolean(session.cwd)
+            })
+            expect(fallbackFiltered).toEqual([])
+        } finally {
+            rmSync(root, { recursive: true, force: true })
+        }
     })
 })

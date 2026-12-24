@@ -2,7 +2,7 @@ import type { Flavors, PermissionModeOf } from '@hapi/protocol/modes'
 
 export type HermesPermissionMode = PermissionModeOf<typeof Flavors.hermes>
 
-export type HermesImageAttachment = {
+export type HermesAttachment = {
     path: string
     mimeType: string
     filename?: string
@@ -17,7 +17,8 @@ export type HermesMode = {
      * - string: concrete model id (e.g. `openrouter:anthropic/claude-sonnet-4`)
      */
     model?: string | null
-    imageAttachments?: HermesImageAttachment[]
+    modelRevision?: number
+    attachments?: HermesAttachment[]
 }
 
 export function hermesModeForPreference(

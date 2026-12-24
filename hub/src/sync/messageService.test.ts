@@ -345,11 +345,11 @@ describe('MessageService message pagination', () => {
     it('returns the latest page with a composite cursor', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-first')
-        const first = store.messages.addMessage(session.id, 'first', 'local-first')
-        const second = store.messages.addMessage(session.id, 'second', 'local-second')
-        const third = store.messages.addMessage(session.id, 'third', 'local-third')
+        const first = store.messages.addMessage(session.id, 'first', 'local-first', null, 999)
         store.messages.markMessagesInvoked(session.id, ['local-first'], 1_000)
+        const second = store.messages.addMessage(session.id, 'second', 'local-second', null, 1_999)
         store.messages.markMessagesInvoked(session.id, ['local-second'], 2_000)
+        const third = store.messages.addMessage(session.id, 'third', 'local-third', null, 2_999)
         store.messages.markMessagesInvoked(session.id, ['local-third'], 3_000)
 
         const page = makeService(store).getMessagesPage(session.id, { limit: 2, before: null })
@@ -395,7 +395,7 @@ describe('MessageService message pagination', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-context')
         const messages = Array.from({ length: 105 }, (_, index) => {
-            const message = store.messages.addMessage(session.id, `message-${index}`, `local-${index}`)
+            const message = store.messages.addMessage(session.id, `message-${index}`, `local-${index}`, null, (index + 1) * 1_000 - 1)
             store.messages.markMessagesInvoked(session.id, [`local-${index}`], (index + 1) * 1_000)
             return message
         })
@@ -545,13 +545,13 @@ describe('MessageService message pagination', () => {
     it('pages forward to a fixed snapshot head', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-after')
-        const first = store.messages.addMessage(session.id, 'first', 'local-first')
-        const second = store.messages.addMessage(session.id, 'second', 'local-second')
-        const third = store.messages.addMessage(session.id, 'third', 'local-third')
-        const fourth = store.messages.addMessage(session.id, 'fourth', 'local-fourth')
+        const first = store.messages.addMessage(session.id, 'first', 'local-first', null, 999)
         store.messages.markMessagesInvoked(session.id, ['local-first'], 1_000)
+        const second = store.messages.addMessage(session.id, 'second', 'local-second', null, 1_999)
         store.messages.markMessagesInvoked(session.id, ['local-second'], 2_000)
+        const third = store.messages.addMessage(session.id, 'third', 'local-third', null, 2_999)
         store.messages.markMessagesInvoked(session.id, ['local-third'], 3_000)
+        const fourth = store.messages.addMessage(session.id, 'fourth', 'local-fourth', null, 3_999)
         store.messages.markMessagesInvoked(session.id, ['local-fourth'], 4_000)
 
         const service = makeService(store)
@@ -572,7 +572,7 @@ describe('MessageService message pagination', () => {
             reset: false
         })
 
-        const fifth = store.messages.addMessage(session.id, 'fifth', 'local-fifth')
+        const fifth = store.messages.addMessage(session.id, 'fifth', 'local-fifth', null, 4_999)
         store.messages.markMessagesInvoked(session.id, ['local-fifth'], 5_000)
 
         const secondDelta = service.getMessagesPage(session.id, {
@@ -590,9 +590,9 @@ describe('MessageService message pagination', () => {
     it('completes a fixed snapshot when no raw row remains before its head', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-after-empty-snapshot-gap')
-        const first = store.messages.addMessage(session.id, 'first', 'local-first')
-        const latest = store.messages.addMessage(session.id, 'latest', 'local-latest')
+        const first = store.messages.addMessage(session.id, 'first', 'local-first', null, 999)
         store.messages.markMessagesInvoked(session.id, ['local-first'], 1_000)
+        const latest = store.messages.addMessage(session.id, 'latest', 'local-latest', null, 3_999)
         store.messages.markMessagesInvoked(session.id, ['local-latest'], 4_000)
 
         const response = makeService(store).getMessagesPage(session.id, {
@@ -616,7 +616,7 @@ describe('MessageService message pagination', () => {
     it('returns a reset latest page when the structural epoch changed', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-after-reset')
-        const first = store.messages.addMessage(session.id, 'first', 'local-first')
+        const first = store.messages.addMessage(session.id, 'first', 'local-first', null, 999)
         store.messages.markMessagesInvoked(session.id, ['local-first'], 1_000)
         const queued = store.messages.addMessage(session.id, 'queued', 'local-queued')
         store.messages.cancelQueuedMessage(session.id, queued.id)
@@ -672,6 +672,22 @@ describe('MessageService.getQueuedState', () => {
 })
 
 describe('MessageService.cancelQueuedMessage race scenarios', () => {
+    it('keeps a live Hermes claim until its receipt arrives after an in-flight cancel', async () => {
+        const store = makeStore()
+        const session = store.sessions.getOrCreateSession('hermes-cancel', { flavor: 'hermes' }, null, 'default')
+        const message = store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'hello' } }, 'prompt')
+        const claimId = crypto.randomUUID()
+        const io = makeIo(ack => ack(null, [{ removed: false, inFlight: true }]))
+        const service = new MessageService(store, io, makePublisher() as unknown as EventPublisher)
+        store.messages.reconcileHermesDispatch(session.id, ['prompt'], 'dispatching', claimId)
+        expect((await service.cancelQueuedMessage(session.id, message.id)).status).toBe('busy')
+        const receipt = () => store.recordMessagesConsumed(session.id, ['prompt'], Date.now(), 'default', { claimId })
+        expect(receipt().consumed).toBe(1)
+        expect(receipt().consumed).toBe(0)
+        expect(store.messages.lookupQueuedMessage(session.id, message.id).status).toBe('invoked')
+        store.close()
+    })
+
     describe('indeterminate cancel recheck', () => {
         it('returns invoked when consumption wins during the cancel ACK wait', async () => {
             const store = makeStore()
@@ -1828,6 +1844,48 @@ describe('MessageService.sweepImmediateQueuedOnSessionEnd — scheduled rows are
         return { io, cliEmitted }
     }
 
+    it('returns a consumed Hermes message on duplicate POST without re-emitting it to a new launcher', async () => {
+        const store = makeStore()
+        const session = store.sessions.getOrCreateSession('hermes-retry', { flavor: 'hermes' }, null, 'default')
+        const { io, cliEmitted } = makeTrackingIo()
+        const service = new MessageService(store, io, makePublisher() as any)
+        const first = await service.sendMessage(session.id, { text: 'old', localId: 'old' })
+        store.messages.markMessagesInvoked(session.id, ['old'], Date.now())
+        const duplicate = await service.sendMessage(session.id, { text: 'old', localId: 'old' })
+        await service.sendMessage(session.id, { text: 'fresh', localId: 'fresh' })
+        expect(duplicate).toEqual({ ...first, inserted: false })
+        expect(cliEmitted).toHaveLength(2)
+    })
+
+    it('keeps Hermes attachment failures editable across session end, replay and duplicate POST', async () => {
+        const store = makeStore()
+        const session = store.sessions.getOrCreateSession('hermes-held', { flavor: 'hermes' }, null, 'default')
+        const { io, cliEmitted } = makeTrackingIo()
+        const service = new MessageService(store, io, makePublisher() as any)
+        await service.sendMessage(session.id, { text: 'image', localId: 'image' })
+        expect(cliEmitted).toHaveLength(1)
+        const row = store.messages.getAllMessages(session.id)[0]!
+        store.messages.holdQueuedMessage(session.id, row.id)
+        expect(service.sweepImmediateQueuedOnSessionEnd(session.id, Date.now())).toBeNull()
+        expect(service.replayImmediateQueuedMessages(session.id)).toBe(0)
+        await service.sendMessage(session.id, { text: 'image', localId: 'image' })
+        expect(cliEmitted).toHaveLength(1)
+        expect(store.messages.getUninvokedLocalMessages(session.id)).toHaveLength(1)
+        expect(store.messages.getAllMessages(session.id)[0]?.deliveryState).toBeUndefined()
+        expect(await service.cancelQueuedMessage(session.id, row.id)).toEqual({ status: 'cancelled', localId: 'image' })
+        expect(store.messages.getAllMessages(session.id)).toHaveLength(0)
+    })
+
+    it('preserves unacknowledged Hermes input when native startup fails', async () => {
+        const store = makeStore()
+        const session = store.sessions.getOrCreateSession('hermes-load', { flavor: 'hermes' }, null, 'default')
+        const service = new MessageService(store, makeNoopIo(), makePublisher() as any)
+        await service.sendMessage(session.id, { text: 'follow up', localId: 'follow-up' })
+        expect(store.messages.getImmediateQueuedLocalMessages(session.id)).toHaveLength(1)
+        expect(service.sweepImmediateQueuedOnSessionEnd(session.id, Date.now())).toBeNull()
+        expect(store.messages.getUninvokedLocalMessages(session.id)).toHaveLength(1)
+    })
+
     it('mature scheduled row at session-end stays uninvoked and is emitted by the next mature scan', () => {
         // R4 race scenario A: CLI dies just after scheduled_at <= now but before
         // the next 5s mature-scan tick — the sweep must NOT touch the scheduled row.
@@ -2219,6 +2277,30 @@ describe('tool-call upsert write skip', () => {
         expect(repeat.updated).toBe(true)
         expect(repeat.message.id).toBe(first.message.id)
         expect(store.messages.getAllMessages(session.id)).toHaveLength(1)
+        store.close()
+    })
+
+    it('merges a background descriptor into the stored tool-call row', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'toolcall-background-stale')
+        const complete = {
+            moment: 'complete', terminal: { status: 'exited', exitCode: 0 }
+        }
+        const stale = { moment: 'start', terminal: { status: 'running' } }
+        const firstContent = toolCallContent('call-bg', { status: 'completed' }) as {
+            content: { data: Record<string, unknown> }
+        }
+        firstContent.content.data.background = complete
+        const staleContent = toolCallContent('call-bg', { status: 'completed' }) as {
+            content: { data: Record<string, unknown> }
+        }
+        staleContent.content.data.background = stale
+
+        store.messages.upsertToolCallMessage(session.id, firstContent, 'call-bg')
+        const merged = store.messages.upsertToolCallMessage(session.id, staleContent, 'call-bg')
+        const data = (merged.message.content as { content: { data: Record<string, unknown> } }).content.data
+
+        expect(data.background).toEqual(complete)
         store.close()
     })
 })

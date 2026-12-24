@@ -6,6 +6,7 @@ import type { AgentState, BackgroundTask, CodexCollaborationMode, Metadata, Perm
 import { getToolCallId, isRedundantGoalStatusEventContent } from '@hapi/protocol/messages'
 import type { Store, StoredSession } from '../../../store'
 import type { SyncEvent } from '../../../sync/syncEngine'
+import { forgetSteerSentAt, takeSteerSentAt } from '../../../sync/steerSentAt'
 import { extractTodoWriteTodosFromMessageContent } from '../../../sync/todos'
 import { extractTeamStateFromMessageContent, applyTeamStateDelta } from '../../../sync/teams'
 import { extractBackgroundTasks } from '../../../sync/backgroundTasks'
@@ -68,7 +69,8 @@ const messageSchema = z.object({
     // Client-provided origin timestamp (epoch ms) — e.g. a Claude transcript
     // entry's own `timestamp`. Only honored for agent messages (no localId);
     // see addMessage in messages.ts.
-    createdAt: z.number().optional()
+    createdAt: z.number().optional(),
+    legacyGeneratedImageId: z.string().regex(/^[a-f0-9]{64}$/).optional()
 })
 
 const updateMetadataSchema = z.object({
@@ -135,10 +137,14 @@ export type SessionHandlersDeps = {
     /** Drops the queued-thinking grace so synchronous CLI handlers (e.g. slash
      *  commands) don't leave the spinner stuck for the full grace window. */
     onMessagesConsumed?: (sessionId: string) => void
+    /** Fired on CONFIRMED prompt consumption (#1717). */
+    onPromptDelivered?: (sessionId: string, deliveredAt: number, steered: boolean) => void
+    /** #1717: the next turn is maintenance, so it must not clear the footer. */
+    onMaintenanceTurn?: (sessionId: string) => void
 }
 
 export function registerSessionHandlers(socket: CliSocketWithData, deps: SessionHandlersDeps): void {
-    const { store, resolveSessionAccess, emitAccessError, onSessionAlive, onSessionReady, onSessionEnd, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed } = deps
+    const { store, resolveSessionAccess, emitAccessError, onSessionAlive, onSessionReady, onSessionEnd, onWebappEvent, onBackgroundTasks, onSessionActivity, onAgentProgress, onSweepImmediateQueued, onMessagesConsumed, onPromptDelivered, onMaintenanceTurn } = deps
 
     socket.on('native-queue-message', data => {
         const parsed = z.object({ sid: z.string(), localId: z.string().min(1), text: z.string().nullable() }).safeParse(data)
@@ -170,7 +176,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             return
         }
 
-        const { sid, localId, createdAt } = parsed.data
+        const { sid, localId, createdAt, legacyGeneratedImageId } = parsed.data
         const raw = parsed.data.message
 
         const content = typeof raw === 'string'
@@ -228,7 +234,50 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         const progressAt = stored.updated ? Date.now() : msg.createdAt
         // The durable row already exists; replay must not be mistaken for
         // fresh agent progress or trigger another round of UI updates.
-        if (wasStored) return
+        if (wasStored) {
+            if (localId && legacyGeneratedImageId) {
+                const reconciled = store.messages.reconcileLegacyGeneratedImageMessage(
+                    sid,
+                    localId,
+                    content,
+                    legacyGeneratedImageId
+                )
+                if (reconciled) {
+                    const update = {
+                        id: randomUUID(),
+                        seq: reconciled.seq,
+                        createdAt: Date.now(),
+                        body: {
+                            t: 'new-message' as const,
+                            sid,
+                            message: {
+                                id: reconciled.id,
+                                seq: reconciled.seq,
+                                createdAt: reconciled.createdAt,
+                                localId: reconciled.localId,
+                                content: reconciled.content
+                            }
+                        }
+                    }
+                    socket.to(`session:${sid}`).emit('update', update)
+                    onWebappEvent?.({
+                        type: 'message-received',
+                        sessionId: sid,
+                        message: {
+                            id: reconciled.id,
+                            seq: reconciled.seq,
+                            localId: reconciled.localId,
+                            content: reconciled.content,
+                            createdAt: reconciled.createdAt,
+                            receivedAt: reconciled.receivedAt,
+                            invokedAt: reconciled.invokedAt,
+                            ...(reconciled.contentRevision ? { contentRevision: reconciled.contentRevision } : {})
+                        }
+                    })
+                }
+            }
+            return
+        }
 
         // A reasoning stream arrives as a series of growing snapshots under one
         // stable id, so a stream should cost one row rather than one per
@@ -321,6 +370,10 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                 localId: msg.localId,
                 content: msg.content,
                 createdAt: msg.createdAt,
+                // Hub arrival must survive the hop into ingestion: without it
+                // the footer falls back to the runner's clock and a slow-clock
+                // agent's genuine blocker is rejected (#1717).
+                receivedAt: msg.receivedAt,
                 invokedAt: msg.invokedAt,
                 ...(msg.contentRevision ? { contentRevision: msg.contentRevision } : {})
             }
@@ -449,7 +502,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                     t: 'update-session' as const,
                     sid,
                     metadata: null,
-                    agentState: { version: result.version, value: agentState }
+                    agentState: { version: result.version, value: result.value }
                 }
             }
             socket.to(`session:${sid}`).emit('update', update)
@@ -457,7 +510,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                 type: 'session-updated',
                 sessionId: sid,
                 data: {
-                    agentState: { version: result.version, value: agentState as AgentState | null },
+                    agentState: { version: result.version, value: result.value as AgentState | null },
                     updatedAt: stored?.updatedAt ?? Date.now()
                 }
             })
@@ -490,37 +543,123 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         onSessionReady?.(data)
     })
 
-    socket.on('messages-consumed', (data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean }) => {
+    socket.on('messages-consumed', (
+        data: { sid: string; localIds: string[]; clearQueuedThinkingGrace?: boolean; steered?: boolean; maintenance?: boolean; claimId?: string },
+        ack?: (response: { ok: boolean }) => void
+    ) => {
+        const reply = typeof ack === 'function' ? ack : () => {}
         if (!data || typeof data.sid !== 'string' || !Array.isArray(data.localIds)) {
+            reply({ ok: false })
             return
         }
         const localIds = data.localIds.filter((id): id is string => typeof id === 'string')
         if (localIds.length === 0) {
+            reply({ ok: false })
             return
         }
-        const sessionAccess = resolveSessionAccess(data.sid)
+        const sessionAccess = resolveSessionAccess(data.sid, { fresh: data.claimId !== undefined })
         if (!sessionAccess.ok) {
             emitAccessError('session', data.sid, sessionAccess.reason)
+            reply({ ok: false })
             return
         }
-        const invokedAt = Date.now()
-        let sessionUpdatedAt: number
+        if (data.claimId !== undefined && (
+            (sessionAccess.value.metadata as Metadata | null)?.flavor !== 'hermes'
+            || socket.handshake.auth.sessionId !== data.sid
+            || !z.string().uuid().safeParse(data.claimId).success
+        )) {
+            reply({ ok: false })
+            return
+        }
+        // A steered agy row is stamped with its remembered send time (see
+        // steerSentAt); a lost entry falls back to the confirmation time.
+        const confirmedAt = Date.now()
+        const steerSentAt = data.steered === true
+            ? localIds
+                .map((localId) => takeSteerSentAt(data.sid, localId))
+                .filter((at): at is number => typeof at === 'number')
+            : []
+        const requestedInvokedAt = steerSentAt.length > 0 ? Math.min(...steerSentAt) : confirmedAt
+        // Only rows that were still uninvoked count as newly delivered. A
+        // replayed acknowledgement after the turn already finished blocked,
+        // and one naming unknown local ids, consume nothing — clearing on
+        // those erased a blocker the agent genuinely reported (#1717).
+        let consumedResult: ReturnType<Store['recordMessagesConsumed']>
         try {
-            sessionUpdatedAt = store.recordMessagesConsumed(
+            consumedResult = store.recordMessagesConsumed(
                 data.sid,
                 localIds,
-                invokedAt,
-                sessionAccess.value.namespace
+                requestedInvokedAt,
+                sessionAccess.value.namespace,
+                // Persist the disposition, not just the live decision below:
+                // the backfill, rewind and merge paths re-derive "was this
+                // answered?" from the transcript long afterwards, and
+                // `invoked_at` alone reads a locally handled command as an
+                // answer the agent never received (#1717).
+                // Session activity follows the acknowledgement, not the row's
+                // transcript position, so a send-time stamp cannot backdate it.
+                {
+                    agentDelivered: data.clearQueuedThinkingGrace !== true && data.maintenance !== true,
+                    activityAt: confirmedAt,
+                    claimId: data.claimId
+                }
             )
         } catch (err) {
             console.error('recordMessagesConsumed failed', err)
             return
         }
+        reply({ ok: true })
+        if (consumedResult.localIds.length === 0) return
+        const invokedAt = consumedResult.invokedAt
+        const sessionUpdatedAt = consumedResult.updatedAt
 
         try {
             onSessionActivity?.(data.sid, sessionUpdatedAt)
         } catch (err) {
             console.error('onSessionActivity failed', err)
+        }
+
+        // #1717: the blocker clears when the agent actually RECEIVES the
+        // prompt, not when the hub optimistically queues it. Clearing at
+        // queue time erased a footer on an idempotent retry of an
+        // already-consumed message (no new turn started), and on a prompt
+        // cancelled before it was ever delivered.
+        //
+        // `clearQueuedThinkingGrace` is the CLI saying it consumed the row
+        // synchronously and no agent turn will follow: a slash command it
+        // handled itself (Copilot `/model`, Pi `/stats`), a message it rejected
+        // or aborted, or a steer that failed. The operator typed something, so
+        // the row counts as consumed — but the agent never saw it, so whatever
+        // it was waiting on is still unanswered. A successful steer reaches the
+        // agent and reports `steered` instead, so it still clears.
+        //
+        // `maintenance` is the same statement on a separate axis: OpenCode
+        // acknowledges /compact when it DEQUEUES the command, before
+        // compaction starts, so that consumed a command rather than delivering
+        // a prompt. It cannot reuse `clearQueuedThinkingGrace`, because
+        // /compact must KEEP that grace for the prompts queued behind it — so
+        // without its own flag the hub cleared an unanswered blocker, and a
+        // cancellation during setup consumed no rows, leaving it gone.
+        if (data.maintenance === true) {
+            // The thinking start that follows must not delete the footer:
+            // OpenCode sends thinking=true before compaction begins, and that
+            // keepalive was erasing a blocker nothing had answered (#1717).
+            try {
+                onMaintenanceTurn?.(data.sid)
+            } catch (err) {
+                console.error('onMaintenanceTurn failed', err)
+            }
+        }
+
+        if (consumedResult.consumed > 0
+            && (data.claimId === undefined || (sessionAccess.value.lastNotifyReceivedAt ?? 0) < invokedAt)
+            && data.clearQueuedThinkingGrace !== true
+            && data.maintenance !== true) {
+            try {
+                onPromptDelivered?.(data.sid, confirmedAt, data.steered === true)
+            } catch (err) {
+                console.error('onPromptDelivered failed', err)
+            }
         }
 
         // Only drop the queued-thinking grace when the CLI explicitly opts in
@@ -535,7 +674,33 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         // batch contract, so preserve its original timestamp even when IDs are
         // heterogeneous, replayed, or unknown. `steered` is a live-only signal
         // (never persisted) that marks mid-turn delivery for the web badge.
-        onWebappEvent?.({ type: 'messages-consumed', sessionId: data.sid, localIds, invokedAt, ...(data.steered === true ? { steered: true } : {}) })
+        onWebappEvent?.({ type: 'messages-consumed', sessionId: data.sid, localIds: consumedResult.localIds, invokedAt, ...(data.steered === true ? { steered: true } : {}) })
+    })
+
+    socket.on('messages-not-dispatched', data => {
+        const parsed = z.object({
+            sid: z.string(), localIds: z.array(z.string().min(1)).min(1), action: z.enum(['cancel', 'hold']),
+            claimId: z.string().uuid().optional()
+        }).safeParse(data)
+        if (!parsed.success || socket.handshake.auth.sessionId !== parsed.data.sid) return
+        const { sid, localIds } = parsed.data
+        const access = resolveSessionAccess(sid, { fresh: true })
+        if (!access.ok) { emitAccessError('session', sid, access.reason); return }
+        if ((access.value.metadata as Metadata | null)?.flavor !== 'hermes') return
+        if (parsed.data.action === 'cancel' && parsed.data.claimId) {
+            store.messages.reconcileHermesDispatch(sid, localIds, 'queued', parsed.data.claimId)
+        }
+        const now = Date.now()
+        for (const localId of new Set(localIds)) {
+            const row = store.messages.lookupQueuedMessage(sid, localId)
+            if (row.status !== 'queued' || row.localId !== localId) continue
+            if (row.scheduledAt !== null && row.scheduledAt > now) continue
+            if (parsed.data.action === 'hold') {
+                store.messages.holdQueuedMessage(sid, row.resolvedId)
+            } else if (store.messages.deleteQueuedMessageById(sid, row.resolvedId)) {
+                onWebappEvent?.({ type: 'message-cancelled', sessionId: sid, messageId: row.resolvedId, localId })
+            }
+        }
     })
 
     socket.on('messages-indeterminate', (data: { sid: string; localIds: string[] }) => {
@@ -555,12 +720,14 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             console.error('recordMessagesIndeterminate failed', err)
             return
         }
+        // The row is held for Retry/Cancel; nothing can confirm the steer anymore.
+        forgetSteerSentAt(data.sid, localIds)
         onWebappEvent?.({ type: 'messages-indeterminate', sessionId: data.sid, localIds })
     })
 
     socket.on('messages-steer-state', (
-        data: { sid: string; localIds: string[]; state: 'queued' | 'dispatching' },
-        ack?: (response: { ok: boolean }) => void
+        data: { sid: string; localIds: string[]; state: 'queued' | 'dispatching'; claimId?: string },
+        ack?: (response: { ok: boolean; queuedLocalIds?: string[] }) => void
     ) => {
         const reply = typeof ack === 'function' ? ack : () => {}
         if (!data || typeof data.sid !== 'string' || !Array.isArray(data.localIds)
@@ -580,6 +747,22 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             return
         }
         try {
+            if ((sessionAccess.value.metadata as Metadata | null)?.flavor === 'hermes') {
+                const claim = z.string().uuid().safeParse(data.claimId)
+                if (socket.handshake.auth.sessionId !== data.sid || !claim.success) {
+                    reply({ ok: false })
+                    return
+                }
+                const result = store.messages.reconcileHermesDispatch(data.sid, localIds, data.state, claim.data)
+                reply(result)
+                if (result.ok && data.state === 'dispatching') {
+                    onWebappEvent?.({ type: 'messages-indeterminate', sessionId: data.sid, localIds, dispatching: true })
+                } else {
+                    const queued = result.queuedLocalIds ?? localIds
+                    if (queued.length) onWebappEvent?.({ type: 'messages-requeued', sessionId: data.sid, localIds: queued })
+                }
+                return
+            }
             const ok = store.recordSteerDeliveryState(
                 data.sid,
                 localIds,
@@ -588,6 +771,9 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             )
             reply({ ok })
             if (ok) {
+                // A requeued steer was never delivered; its send time must not
+                // stamp a later confirmation (e.g. after an explicit Retry).
+                if (data.state === 'queued') forgetSteerSentAt(data.sid, localIds)
                 onWebappEvent?.(data.state === 'queued'
                     ? { type: 'messages-requeued', sessionId: data.sid, localIds }
                     : { type: 'messages-indeterminate', sessionId: data.sid, localIds, dispatching: true })

@@ -125,9 +125,14 @@ function extractLaunchConfig(body: Record<string, unknown>): {
         }
     }
     if (has('collaborationMode')) {
-        launch.collaborationMode = typeof body.collaborationMode === 'string'
-            ? body.collaborationMode as CodexCollaborationMode
-            : null
+        launch.collaborationMode = body.collaborationMode === null || body.collaborationMode === undefined
+            ? null
+            : typeof body.collaborationMode === 'string'
+                ? body.collaborationMode as CodexCollaborationMode
+                : undefined
+        if (launch.collaborationMode !== null && launch.collaborationMode !== 'default' && launch.collaborationMode !== 'plan') {
+            return { launch, validationError: 'Invalid collaborationMode' }
+        }
     }
     return { launch }
 }
@@ -142,17 +147,6 @@ export function createLocalSessionRoutes(options: {
     for (const source of options.sources) {
         const listPath = `/${source.routeBase}/sessions`
         const importPath = `/${source.routeBase}/import-sessions`
-
-        app.use(`/${source.routeBase}/*`, async (c, next) => {
-            if (c.get('namespace') !== 'default') {
-                return c.json({
-                    success: false,
-                    error: `${source.displayName} session import is not available outside the default namespace`,
-                    sessions: []
-                }, 403)
-            }
-            return next()
-        })
 
         app.get(listPath, async (c) => {
             const namespace = c.get('namespace')

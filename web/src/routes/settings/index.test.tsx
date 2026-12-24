@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { I18nProvider } from '@/lib/i18n-context'
 import { CHAT_SHORTCUTS_STORAGE_KEY } from '@/lib/chatShortcuts'
@@ -14,8 +14,8 @@ import SettingsVoiceVoicesPage from './voice-voices'
 import SettingsVoiceAdvancedPage from './voice-advanced'
 import SettingsUsagePage from './usage'
 
-const { context, navigate, setAppearance, setColorTheme, setFontScale, setTerminalFontSize, setComposerEnterBehavior, setCodexExplorationCollapsed, setVoice, setAppBadgeEnabled } = vi.hoisted(() => ({
-    context: { token: '' },
+const { context, navigate, setAppearance, setColorTheme, setFontScale, setTerminalFontSize, setComposerEnterBehavior, setCodexExplorationCollapsed, setVoice, setSessionHeaderMetadata, setAppBadgeEnabled } = vi.hoisted(() => ({
+    context: { token: '', baseUrl: '' },
     navigate: vi.fn(),
     setAppearance: vi.fn(),
     setColorTheme: vi.fn(),
@@ -24,6 +24,7 @@ const { context, navigate, setAppearance, setColorTheme, setFontScale, setTermin
     setComposerEnterBehavior: vi.fn(),
     setCodexExplorationCollapsed: vi.fn(),
     setVoice: vi.fn(),
+    setSessionHeaderMetadata: vi.fn(),
     setAppBadgeEnabled: vi.fn(),
 }))
 
@@ -43,6 +44,7 @@ const updateHubSettings = vi.fn().mockResolvedValue({
     ...hubSettingsFixture,
     sessionSummaryContract: true
 })
+const getAiSearchAgents = vi.fn().mockRejectedValue(new Error('unavailable'))
 const getUsageSummary = vi.fn().mockResolvedValue({
     range: { from: null, to: null },
     totals: {
@@ -180,6 +182,7 @@ vi.mock('@/hooks/useSessionHeaderMetadata', () => ({
         preferences: {
             showLabels: true,
             agent: true,
+            agentIcon: true,
             project: true,
             model: true,
             reasoning: true,
@@ -190,7 +193,7 @@ vi.mock('@/hooks/useSessionHeaderMetadata', () => ({
             updatedAt: false,
             worktree: true,
         },
-        setPreference: vi.fn(),
+        setPreference: setSessionHeaderMetadata,
     }),
 }))
 
@@ -247,6 +250,7 @@ vi.mock('@/lib/app-context', () => ({
         api: {
             getHubSettings,
             updateHubSettings,
+            getAiSearchAgents,
             getUsageSummary,
             getUsageQuotas,
             getSessions: vi.fn().mockResolvedValue({ sessions: [] }),
@@ -255,7 +259,7 @@ vi.mock('@/lib/app-context', () => ({
             }),
             deletePasskey: vi.fn()
         },
-        baseUrl: 'http://127.0.0.1:3006',
+        baseUrl: context.baseUrl,
         token: context.token,
     }),
 }))
@@ -315,8 +319,11 @@ vi.mock('./useVoiceSettings', () => ({
     }),
 }))
 
-function renderPage(page: React.ReactElement) {
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+function createQueryClient() {
+    return new QueryClient({ defaultOptions: { queries: { retry: false } } })
+}
+
+function renderPage(page: React.ReactElement, queryClient = createQueryClient()) {
     return render(
         <QueryClientProvider client={queryClient}>
             <I18nProvider>{page}</I18nProvider>
@@ -334,6 +341,7 @@ describe('responsive settings pages', () => {
             sessionSummaryContract: true
         })
         context.token = `x.${btoa(JSON.stringify({ ns: 'default' }))}.x`
+        context.baseUrl = 'http://127.0.0.1:3006'
     })
 
     it('renders the mobile hub categories with current summaries', () => {
@@ -441,6 +449,21 @@ describe('responsive settings pages', () => {
         expect(screen.getByText('选择是否让受支持的智能体输出状态摘要，以及是否在聊天中显示。')).toBeInTheDocument()
     })
 
+    it('restores automatic AI-search ranker selection after a disconnected pin', async () => {
+        getHubSettings.mockResolvedValue({ ...hubSettingsFixture, aiSearchAgent: 'pi' })
+        updateHubSettings.mockResolvedValue({ ...hubSettingsFixture, aiSearchAgent: 'auto' })
+        getAiSearchAgents.mockResolvedValue({
+            configuredAgent: 'pi', resolvedAgent: null,
+            agents: [{ agent: 'provider', available: false }, { agent: 'claude', available: false }, { agent: 'pi', available: false }]
+        })
+        renderPage(<SettingsGeneralPage />)
+
+        const pinned = await screen.findByRole('radio', { name: 'pi (unavailable)' })
+        expect(pinned).toHaveAttribute('aria-checked', 'true')
+        fireEvent.click(within(pinned.closest<HTMLElement>('[role="radiogroup"]')!).getByRole('radio', { name: 'Auto' }))
+        await waitFor(() => expect(updateHubSettings).toHaveBeenCalledWith({ aiSearchAgent: 'auto' }))
+    })
+
     it('explains and keeps summary generation separate from chat display', async () => {
         updateHubSettings.mockImplementation(async (patch: { sessionSummaryContract?: boolean; sessionSummaryInChat?: boolean }) => ({
             sessionSummaryContract: patch.sessionSummaryContract ?? false,
@@ -467,6 +490,27 @@ describe('responsive settings pages', () => {
         })
     })
 
+    it('sends hub settings saves one at a time, in edit order', async () => {
+        let resolveFirst!: (value: unknown) => void
+        updateHubSettings.mockReset()
+        updateHubSettings.mockImplementationOnce(() => new Promise((done) => { resolveFirst = done }))
+        updateHubSettings.mockResolvedValue(hubSettingsFixture)
+
+        renderPage(<SettingsGeneralPage />)
+        for (const flavor of ['codex', 'grok']) {
+            const input = await screen.findByRole('textbox', { name: `Default models: ${flavor}` })
+            fireEvent.focus(input)
+            fireEvent.change(input, { target: { value: `${flavor}-next` } })
+            fireEvent.blur(input)
+        }
+
+        // Give an unqueued second PUT the chance to start before counting.
+        await act(() => new Promise((done) => setTimeout(done, 20)))
+        expect(updateHubSettings).toHaveBeenCalledTimes(1)
+        await act(async () => { resolveFirst(hubSettingsFixture) })
+        await waitFor(() => expect(updateHubSettings).toHaveBeenLastCalledWith({ peerSpawnDefaults: { models: { grok: 'grok-next' } } }))
+    })
+
     it('renders compact display controls without dropdown popovers', () => {
         renderPage(<SettingsDisplayPage />)
         expect(screen.getByRole('radio', { name: 'OLED Black' })).toBeInTheDocument()
@@ -479,12 +523,15 @@ describe('responsive settings pages', () => {
         fireEvent.click(appBadgeToggle)
         expect(setAppBadgeEnabled).toHaveBeenCalledWith(true)
         expect(screen.getByRole('checkbox', { name: 'Show field labels' })).toBeChecked()
+        expect(screen.getByRole('checkbox', { name: 'Agent icon' })).toBeChecked()
         expect(screen.getByRole('checkbox', { name: 'Project' })).toBeChecked()
         expect(screen.getByRole('checkbox', { name: 'Effort' })).toBeChecked()
         expect(screen.getByRole('checkbox', { name: 'Machine' })).toBeChecked()
         expect(screen.getByRole('checkbox', { name: 'Active time' })).toBeChecked()
         expect(screen.getByRole('checkbox', { name: 'Created time' })).not.toBeChecked()
         expect(screen.getByRole('checkbox', { name: 'Updated time' })).not.toBeChecked()
+        fireEvent.click(screen.getByRole('checkbox', { name: 'Agent icon' }))
+        expect(setSessionHeaderMetadata).toHaveBeenCalledWith('agentIcon', false)
         expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
         // Fixed session order removed — SessionListView owns list order (#2263).
         expect(screen.queryByRole('checkbox', { name: 'Fixed session order' })).not.toBeInTheDocument()
@@ -654,5 +701,50 @@ describe('responsive settings pages', () => {
 
         expect(await screen.findByText('Refresh quota timeout')).toBeInTheDocument()
         expect(screen.getByText('dev@example.com')).toBeInTheDocument()
+    })
+
+    it('does not show or refetch the previous owner\'s cached usage after a same-tab account change', async () => {
+        const queryClient = createQueryClient()
+        const ownerPage = renderPage(<SettingsUsagePage />, queryClient)
+        expect(await screen.findByText('dev@example.com')).toBeInTheDocument()
+        expect(await screen.findByText('Processed tokens (cache included)')).toBeInTheDocument()
+        ownerPage.unmount()
+
+        context.token = `x.${btoa(JSON.stringify({ ns: 'tenant' }))}.x`
+        renderPage(<SettingsUsagePage />, queryClient)
+
+        expect(screen.queryByText('dev@example.com')).not.toBeInTheDocument()
+        expect(screen.queryByText('Processed tokens (cache included)')).not.toBeInTheDocument()
+        expect(screen.getByText('Only the hub owner can view this page.')).toBeInTheDocument()
+        expect(getUsageSummary).toHaveBeenCalledTimes(1)
+        expect(getUsageQuotas).toHaveBeenCalledTimes(1)
+        const ownerKeys = queryClient.getQueryCache().getAll().filter((query) => query.state.data).map((query) => query.queryKey)
+        expect(ownerKeys).toHaveLength(2)
+        for (const key of ownerKeys) expect(key.slice(-2)).toEqual(['default', 'http://127.0.0.1:3006'])
+    })
+
+    it('keeps a quota refresh that outlives a hub switch out of the new hub\'s page', async () => {
+        const queryClient = createQueryClient()
+        const firstHubPage = renderPage(<SettingsUsagePage />, queryClient)
+        expect(await screen.findByText('dev@example.com')).toBeInTheDocument()
+        const firstHubQuotas = await getUsageQuotas.mock.results[0].value
+
+        let finishRefresh: (quotas: unknown) => void = () => {}
+        getUsageQuotas.mockReturnValueOnce(new Promise((resolve) => { finishRefresh = resolve }))
+        fireEvent.click(screen.getByRole('button', { name: 'Refresh quotas' }))
+        firstHubPage.unmount()
+
+        // App.tsx clears the cache on a hub switch, which does not cancel the refresh.
+        queryClient.clear()
+        context.baseUrl = 'http://other-hub.local'
+        getUsageQuotas.mockResolvedValueOnce({ machines: [], updatedAt: 1700000000000 })
+        renderPage(<SettingsUsagePage />, queryClient)
+        expect(await screen.findByText('No online machines with installed CLI accounts.')).toBeInTheDocument()
+
+        await act(async () => {
+            finishRefresh(firstHubQuotas)
+            await new Promise((resolve) => setTimeout(resolve, 0))
+        })
+        expect(screen.queryByText('dev@example.com')).not.toBeInTheDocument()
     })
 })

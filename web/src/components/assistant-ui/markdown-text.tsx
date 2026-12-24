@@ -752,6 +752,10 @@ function A(props: ComponentPropsWithoutRef<'a'>) {
 
     const { onClick, href, ...rest } = props
 
+    // Local file candidate (POSIX or Windows, or raw / %5C-normalized drive path):
+    // classify with workspace before painting FilePathAnchor or treating `C:` as a
+    // custom URI scheme. Reject empty / non-absolute / scheme-relative payloads
+    // fail-closed (do not fall through to custom-scheme confirmation for this scheme).
     const isCandidateHref = href ? normalizedScheme(href) === 'hapi-file-candidate' : false
     if (isCandidateHref && (!candidatePath || (!/^[A-Za-z]:[\\/]/.test(candidatePath) && (!candidatePath.startsWith('/') || candidatePath.startsWith('//'))))) {
         return (
@@ -1060,11 +1064,15 @@ export const defaultComponents: DefaultComponentsMap = memoizeMarkdownComponents
     img: Image,
 } as const) as unknown as DefaultComponentsMap
 
-export function MarkdownText({ smooth }: { smooth?: boolean } = {}) {
+// Every reveal step parses the whole part again, so the typewriter must not
+// commit on every animation frame.
+export const STREAMING_SMOOTH = { minCommitMs: 100 } satisfies MarkdownTextPrimitiveProps['smooth']
+
+export function MarkdownText({ smooth = false }: { smooth?: boolean } = {}) {
     return (
         <UriConfirmProvider>
             <MarkdownTextPrimitive
-                smooth={smooth}
+                smooth={smooth && STREAMING_SMOOTH}
                 remarkPlugins={MARKDOWN_PLUGINS}
                 rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
                 components={defaultComponents}

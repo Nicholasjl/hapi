@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AgentBackend, PermissionRequest } from '@/agent/types'
 import type { ApiSessionClient } from '@/api/apiSession'
 import type { PermissionMode } from '@hapi/protocol/types'
-import { AcpPermissionHandler } from './AcpPermissionHandler'
+import { AcpPermissionHandler, AUTO_APPROVAL_HISTORY_LIMIT } from './AcpPermissionHandler'
 
 function setup(mode: PermissionMode, options?: ConstructorParameters<typeof AcpPermissionHandler>[3]) {
     let onRequest: ((request: PermissionRequest) => void) | null = null
@@ -239,89 +239,43 @@ describe('AcpPermissionHandler questions for the user', () => {
     })
 })
 
-describe('AcpPermissionHandler bridge tool approvals', () => {
-    function answerPermission(client: ReturnType<typeof setupWithHandler>['client'], response: Record<string, unknown>) {
-        const register = client.rpcHandlerManager.registerHandler.mock.calls[0]!
-        const permissionRpc = register[1] as (payload: unknown) => Promise<void>
-        return permissionRpc(response)
+describe('AcpPermissionHandler automatic approval history', () => {
+    type Completed = Record<string, { createdAt?: number | null; completedAt?: number | null; status: string; arguments?: unknown; answers?: unknown }>
+
+    async function approve(state: { completedRequests?: Completed }) {
+        const { backend, client, request } = setup('always-proceed')
+        request({ ...commandRequest, id: 'perm-new', toolCallId: 'call_new' })
+        await vi.waitFor(() => expect(client.updateAgentState).toHaveBeenCalled())
+        expect(backend.respondToPermission).toHaveBeenCalled()
+        const update = client.updateAgentState.mock.calls[0]![0] as (state: object) => { completedRequests: Completed }
+        return update(state).completedRequests
     }
 
-    it('queues an interactive approval card and resolves on approve, deny, or abort', async () => {
-        const waits: string[] = []
-        const onAbort = vi.fn()
-        const { client, handler, backend } = setupWithHandler('request-review', {
-            onUserWait: () => {
-                waits.push('start')
-                return () => waits.push('end')
-            }
-        })
+    it('records an automatic approval without the tool input', async () => {
+        const completed = await approve({})
 
-        const approvedPromise = handler.requestToolApproval('bridge-1', 'mcp__hapi__inspect_peer', { sessionIdPrefix: 'abc' })
-        expect(handler.hasPendingRequests()).toBe(true)
-        const update = client.updateAgentState.mock.calls.at(-1)![0] as (state: object) => { requests: Record<string, { tool: string; arguments: unknown }> }
-        expect(update({}).requests['bridge-1']).toMatchObject({
-            tool: 'mcp__hapi__inspect_peer',
-            arguments: { sessionIdPrefix: 'abc' }
-        })
-
-        await answerPermission(client, { id: 'bridge-1', approved: true, decision: 'approved' })
-        await expect(approvedPromise).resolves.toEqual({ approved: true, decision: 'approved' })
-        expect(handler.hasPendingRequests()).toBe(false)
-        expect(backend.respondToPermission).not.toHaveBeenCalled()
-        expect(waits).toEqual(['start', 'end'])
-
-        const deniedPromise = handler.requestToolApproval('bridge-2', 'mcp__hapi__ping_peer', { sessionIdPrefix: 'abc', message: 'hi' })
-        await answerPermission(client, { id: 'bridge-2', approved: false, decision: 'denied', reason: 'Nope' })
-        await expect(deniedPromise).resolves.toEqual({ approved: false, decision: 'denied', reason: 'Nope' })
-
-        const abortedPromise = handler.requestToolApproval('bridge-3', 'mcp__hapi__spawn_peer', { directory: '/tmp', message: 'go' }, { onAbort })
-        await answerPermission(client, { id: 'bridge-3', approved: false, decision: 'abort', reason: 'Stop now' })
-        await expect(abortedPromise).resolves.toEqual({ approved: false, decision: 'abort', reason: 'Stop now' })
-        expect(onAbort).toHaveBeenCalledOnce()
-
-        const failingAbort = vi.fn(async () => { throw new Error('transport closed') })
-        const abortThrowsPromise = handler.requestToolApproval('bridge-4', 'mcp__hapi__spawn_peer', { directory: '/tmp', message: 'go' }, { onAbort: failingAbort })
-        await answerPermission(client, { id: 'bridge-4', approved: false, decision: 'abort' })
-        await expect(abortThrowsPromise).resolves.toEqual({ approved: false, decision: 'abort' })
-        expect(failingAbort).toHaveBeenCalledOnce()
-        expect(handler.hasPendingRequests()).toBe(false)
+        expect(completed['perm-new']).toMatchObject({ tool: 'grep -n think notes.md', toolCallId: 'call_new', status: 'approved' })
+        expect(completed['perm-new']!.arguments).toBeNull()
     })
 
-    it('cancels and finalizes a pending bridge approval when its AbortSignal fires', async () => {
-        const waits: string[] = []
-        const { client, handler } = setupWithHandler('request-review', {
-            onUserWait: () => {
-                waits.push('start')
-                return () => waits.push('end')
-            }
-        })
-        const controller = new AbortController()
-        const pending = handler.requestToolApproval('bridge-abort', 'mcp__hapi__inspect_peer', { sessionIdPrefix: 'abc' }, { signal: controller.signal })
-        expect(handler.hasPendingRequests()).toBe(true)
-
-        controller.abort()
-
-        await expect(pending).resolves.toEqual({
-            approved: false,
-            decision: 'abort',
-            reason: 'MCP request cancelled'
-        })
-        expect(handler.hasPendingRequests()).toBe(false)
-        expect(waits).toEqual(['start', 'end'])
-        const finalize = client.updateAgentState.mock.calls.at(-1)![0] as (state: object) => {
-            requests?: Record<string, unknown>
-            completedRequests?: Record<string, { status: string }>
+    it('keeps only the newest automatic approvals and every answered request', async () => {
+        const completedRequests: Completed = {}
+        for (let i = 0; i < AUTO_APPROVAL_HISTORY_LIMIT + 5; i++) {
+            completedRequests[`auto-${i}`] = { createdAt: i, completedAt: i, status: 'approved', arguments: { i } }
         }
-        const finalState = finalize({
-            requests: { 'bridge-abort': { tool: 'mcp__hapi__inspect_peer', arguments: {}, createdAt: 1 } }
-        })
-        expect(finalState.requests?.['bridge-abort']).toBeUndefined()
-        expect(finalState.completedRequests?.['bridge-abort']?.status).toBe('canceled')
+        completedRequests['asked'] = { createdAt: 1, completedAt: 2, status: 'approved' }
+        completedRequests['denied'] = { createdAt: 1, completedAt: 1, status: 'denied' }
+        completedRequests['question'] = { createdAt: 3, completedAt: 3, status: 'approved', answers: { q: ['a'] } }
 
-        // Already-aborted signals fail closed immediately without registering anything.
-        await expect(handler.requestToolApproval('bridge-pre', 'mcp__hapi__inspect_peer', {}, { signal: controller.signal }))
-            .resolves.toEqual({ approved: false, decision: 'abort', reason: 'MCP request cancelled' })
-        expect(handler.isUsed('bridge-pre')).toBe(false)
+        const completed = await approve({ completedRequests })
+        const automatic = Object.keys(completed).filter((id) => id.startsWith('auto-') || id === 'perm-new')
+
+        expect(automatic).toHaveLength(AUTO_APPROVAL_HISTORY_LIMIT)
+        expect(completed).not.toHaveProperty('auto-5')
+        expect(completed).toHaveProperty('auto-6')
+        expect(completed).toHaveProperty('perm-new')
+        expect(completed).toHaveProperty('asked')
+        expect(completed).toHaveProperty('denied')
+        expect(completed).toHaveProperty('question')
     })
-
 })

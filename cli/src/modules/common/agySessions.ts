@@ -17,7 +17,10 @@ import {
     AGY_WAKEUP_CONTINUE_PROMPT,
     type AgyOpenBackgroundCommand,
     type AgyTranscriptStep,
+    type AgyTranscriptToolCall,
     agyTranscriptPaths,
+    buildAgyBackgroundKilledToolResult,
+    consumeKilledAgyBackgroundCommand,
     convertAgyReactiveSteps,
     decodeAgyTranscriptArgs,
     extractAgyBackgroundTaskId,
@@ -49,6 +52,7 @@ export type AgySessionStoreOptions = {
     brainDir?: string
     limit?: number
     opener?: AgyDatabaseOpener
+    isWithinWorkspaceRoots?: (session: { cwd?: string | null }) => Promise<boolean>
 }
 
 type ConversationSummaryRow = {
@@ -316,7 +320,7 @@ export function convertAgyTranscriptStepsToMessages(
     const messages: AgyImportedMessage[] = []
     const openBackgroundCommands: AgyOpenBackgroundCommand[] = []
     const toolNativeNames = new Map<string, string>()
-    const pendingActionCalls: Array<{ callId: string; nativeName: string }> = []
+    const pendingActionCalls: Array<{ callId: string; nativeName: string; call: AgyTranscriptToolCall }> = []
     let firstUserMessage: string | null = null
     let lastUserMessage: string | null = null
 
@@ -431,7 +435,7 @@ export function convertAgyTranscriptStepsToMessages(
                         content: payload
                     })
                 }
-                pendingActionCalls.push({ callId, nativeName: call.name })
+                pendingActionCalls.push({ callId, nativeName: call.name, call })
             }
             continue
         }
@@ -446,13 +450,32 @@ export function convertAgyTranscriptStepsToMessages(
                 buildActionStepToolResult(pending, step, openBackgroundCommands),
                 toolNativeNames
             )
-            if (!payload) continue
-            messages.push({
-                localId: `agy:${sessionId}:step:${step.step_index}:0`,
-                anchor: `step:${step.step_index}:0`,
-                createdAt,
-                content: payload
-            })
+            if (payload) {
+                messages.push({
+                    localId: `agy:${sessionId}:step:${step.step_index}:0`,
+                    anchor: `step:${step.step_index}:0`,
+                    createdAt,
+                    content: payload
+                })
+            }
+            const killed = consumeKilledAgyBackgroundCommand(pending.call, step, openBackgroundCommands)
+            if (killed) {
+                const killedPayload = toAgyAgentContent(
+                    sessionId,
+                    step.step_index,
+                    'killed',
+                    buildAgyBackgroundKilledToolResult(killed.callId),
+                    toolNativeNames
+                )
+                if (killedPayload) {
+                    messages.push({
+                        localId: `agy:${sessionId}:step:${step.step_index}:killed`,
+                        anchor: `step:${step.step_index}:killed`,
+                        createdAt,
+                        content: killedPayload
+                    })
+                }
+            }
         }
     }
 
@@ -487,9 +510,13 @@ function safeFileStat(filePath: string): { mtimeMs: number } | null {
     }
 }
 
-async function listTranscriptFallbackSummaries(brainDir: string, limit: number): Promise<AgyLocalSessionSummary[]> {
+async function listTranscriptFallbackSummaries(
+    brainDir: string,
+    limit: number,
+    isWithinWorkspaceRoots?: (session: { cwd?: string | null }) => Promise<boolean>
+): Promise<AgyLocalSessionSummary[]> {
     const entries = await readdir(brainDir, { withFileTypes: true }).catch(() => [])
-    const summaries: AgyLocalSessionSummary[] = []
+    const candidates: Array<{ sessionId: string; compactPath: string; mtimeMs: number }> = []
 
     for (const entry of entries) {
         if (!entry.isDirectory()) continue
@@ -498,24 +525,33 @@ async function listTranscriptFallbackSummaries(brainDir: string, limit: number):
         if (!paths) continue
         const stats = safeFileStat(paths.compactPath)
         if (!stats) continue
+        candidates.push({ sessionId, compactPath: paths.compactPath, mtimeMs: stats.mtimeMs })
+    }
 
-        const steps = readAgyTranscriptStepsAfter(brainDir, sessionId, -1)
-        const parsed = convertAgyTranscriptStepsToMessages(sessionId, steps, stats.mtimeMs)
+    candidates.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.sessionId.localeCompare(b.sessionId))
+
+    const summaries: AgyLocalSessionSummary[] = []
+    for (const candidate of candidates) {
+        if (isWithinWorkspaceRoots && !(await isWithinWorkspaceRoots({ cwd: null }))) {
+            continue
+        }
+        const steps = readAgyTranscriptStepsAfter(brainDir, candidate.sessionId, -1)
+        const parsed = convertAgyTranscriptStepsToMessages(candidate.sessionId, steps, candidate.mtimeMs)
         if (parsed.messages.length === 0) continue
 
         summaries.push({
-            id: sessionId,
-            title: buildSummaryTitle({ fallbackText: parsed.firstUserMessage, sessionId }),
+            id: candidate.sessionId,
+            title: buildSummaryTitle({ fallbackText: parsed.firstUserMessage, sessionId: candidate.sessionId }),
             lastUserMessage: parsed.lastUserMessage,
             cwd: null,
-            file: paths.compactPath,
-            modifiedAt: stats.mtimeMs,
+            file: candidate.compactPath,
+            modifiedAt: candidate.mtimeMs,
             messageCount: parsed.messages.length
         })
+        if (summaries.length >= limit) break
     }
 
-    summaries.sort((a, b) => (b.modifiedAt - a.modifiedAt) || a.id.localeCompare(b.id))
-    return summaries.slice(0, limit)
+    return summaries
 }
 
 export async function listLocalAgySessionSummaries(
@@ -527,12 +563,12 @@ export async function listLocalAgySessionSummaries(
     const db = await openDb(dbPath, options.opener)
 
     if (!db) {
-        return await listTranscriptFallbackSummaries(brainDir, limit)
+        return await listTranscriptFallbackSummaries(brainDir, limit, options.isWithinWorkspaceRoots)
     }
 
     try {
         if (!hasTable(db, 'conversation_summaries')) {
-            return await listTranscriptFallbackSummaries(brainDir, limit)
+            return await listTranscriptFallbackSummaries(brainDir, limit, options.isWithinWorkspaceRoots)
         }
 
         const rows = db.query(`
@@ -552,6 +588,11 @@ export async function listLocalAgySessionSummaries(
             const stats = safeFileStat(paths.compactPath)
             if (!stats) continue
 
+            const cwd = parseAgyWorkspaceCwd(row.workspace_uris)
+            if (options.isWithinWorkspaceRoots && !(await options.isWithinWorkspaceRoots({ cwd }))) {
+                continue
+            }
+
             const modifiedAt = parseAgyTimestampMs(row.last_modified_time) ?? stats.mtimeMs
             summaries.push({
                 id: row.conversation_id,
@@ -561,7 +602,7 @@ export async function listLocalAgySessionSummaries(
                     sessionId: row.conversation_id
                 }),
                 lastUserMessage: formatSummaryPreview(row.preview),
-                cwd: parseAgyWorkspaceCwd(row.workspace_uris),
+                cwd,
                 file: paths.compactPath,
                 modifiedAt
             })
@@ -646,11 +687,13 @@ export async function listLocalAgySessionsWithMessagesByIds(
 
         const row = rowsById.get(sessionId)
         const modifiedAt = parseAgyTimestampMs(row?.last_modified_time) ?? stats.mtimeMs
-        const { steps: allSteps, incompleteTail } = readAgyTranscriptForImport(brainDir, sessionId)
+        const { steps: allSteps, incompleteTail, malformedRow } = readAgyTranscriptForImport(brainDir, sessionId)
         const { steps, hadMissingFullRows, hadUnsettledSteps } = selectStableCompleteAgySteps(allSteps)
         const converted = convertAgyTranscriptStepsToMessages(sessionId, steps, modifiedAt)
         let importError: string | undefined
-        if (
+        if (malformedRow) {
+            importError = 'Antigravity transcript contains a malformed step row; wait for flush or repair before importing'
+        } else if (
             incompleteTail
             || hadMissingFullRows
             || hadUnsettledSteps

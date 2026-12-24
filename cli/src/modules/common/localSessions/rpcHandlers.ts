@@ -32,6 +32,7 @@ export function registerLocalSessionHandlers(deps: LocalSessionHandlerDeps): voi
                 const listed = await source.list({
                     cwd: rawCwd || null,
                     sessionIds: requestedIds ? [...requestedIds] : null,
+                    isSessionWithinWorkspaceRoots: (session) => deps.isSessionWithinWorkspaceRoots(session),
                     ...(parsed.data.messageOffset !== undefined ? { messageOffset: parsed.data.messageOffset } : {}),
                     ...(parsed.data.maxResponseBytes !== undefined ? { maxResponseBytes: parsed.data.maxResponseBytes } : {})
                 })

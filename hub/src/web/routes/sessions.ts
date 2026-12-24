@@ -1,5 +1,6 @@
 import { compareSessionSummaries } from '@hapi/protocol'
 import {
+    AiSessionSearchRequestSchema,
     ATTACHED_JOB_STALE_MS,
     AcknowledgeModelErrorRequestSchema,
     AttachedJobPatchSchema,
@@ -39,6 +40,7 @@ import {
     UpdateSessionSummaryRequestSchema,
     supportsModelChange,
     supportsEffort,
+    SetSessionBlockedAckRequestSchema,
     usesEffortWithModelChange,
     usesModelReasoningEffort,
     toSessionSummary,
@@ -56,19 +58,30 @@ import type { WebAppEnv } from '../middleware/auth'
 import { loadScratchlistAttachmentLimitsFromEnv } from '../../config/scratchlistAttachmentLimits'
 import { validateScratchlistAttachmentsForWrite, scratchlistSessionBytesBeforeForPut } from '../../scratchlistAttachments/validate'
 import { TitleSuggestionError } from '../../sync/titleSuggestion'
+import {
+    AiSessionSearchError,
+    resolveAiSearchAgents,
+    runAiSessionSearch
+} from '../../sync/aiSessionSearch'
+import { getSettingsFile, readSettingsOrThrowCached } from '../../config/settings'
 import { mapExternalRefRouteError } from '../../sync/externalRefErrors'
 import {
     MAX_CONTENT_SEARCH_SESSION_SCOPE_BYTES,
     serializeContentSearchSessionIds
 } from '../../store/messageContentSearch'
 import { ArchiveCleanupError } from '../../sync/archiveCleanupError'
+import { BlockedAckMissingKeyError } from '../../sync/sessionCache'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
+import { normalizeSessionSearchQuery, scoreSessionSearchMatch } from './sessionSearchMatch'
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 // Leave room for the query, limit, and JSON envelope; the serialized session
 // scope itself remains bounded by MAX_CONTENT_SEARCH_SESSION_SCOPE_BYTES.
 const MAX_CONTENT_SEARCH_REQUEST_BYTES = MAX_CONTENT_SEARCH_SESSION_SCOPE_BYTES + 4 * 1024
+// AI search takes the whole scope in one request, so one submit makes one
+// ranking call. The hub splits it for the content index. Fits ~100k sessions.
+const MAX_AI_SEARCH_REQUEST_BYTES = 4 * 1024 * 1024
 const MAX_CONTENT_SEARCH_QUERY_CHARACTERS = 200
 
 export type SessionsRouteOptions = {
@@ -274,8 +287,98 @@ export function createSessionsRoutes(
             }
         })
 
-        return c.json({ sessions, serverTime: Date.now() })
+        return c.json({ sessions, serverTime: Date.now(), hubGeneration: engine.hubGeneration })
     })
+
+    // Keyword inventory search — not recency-bounded like list_peers / GET ?limit=.
+    // Must be registered before /sessions/:id so "search" is not treated as an id.
+    // POST JSON body keeps the query out of Hono's default access log (URL+query).
+    const respondToSessionMetadataSearch = (
+        c: Context<WebAppEnv>,
+        engine: SyncEngine,
+        qRaw: string,
+        limitRaw: unknown
+    ) => {
+        const normalizedQuery = normalizeSessionSearchQuery(qRaw)
+        if (!normalizedQuery) {
+            return c.json({ error: 'query field q is required', code: 'bad_args' }, 400)
+        }
+
+        const parsedLimit = limitRaw === undefined || limitRaw === null || limitRaw === ''
+            ? 30
+            : Number(limitRaw)
+        // Cap matches GET /sessions (500). MCP/CLI public page stays ≤100; clients
+        // request peerListFetchLimit (= page + caller/overflow pad, e.g. 102) so
+        // hasMore stays honest after excluding the caller.
+        const limit = Number.isFinite(parsedLimit)
+            ? Math.min(500, Math.max(1, Math.floor(parsedLimit)))
+            : 30
+
+        const namespace = c.get('namespace')
+        const ranked = engine.getSessionsByNamespace(namespace)
+            .map((session) => ({
+                session,
+                score: scoreSessionSearchMatch(session, normalizedQuery)
+            }))
+            .filter((row) => row.score > 0)
+            .sort((a, b) => {
+                if (b.score !== a.score) {
+                    return b.score - a.score
+                }
+                return b.session.updatedAt - a.session.updatedAt
+            })
+            .slice(0, limit)
+            .map((row) => row.session)
+
+        const scheduledCounts = engine.getFutureScheduledMessageCounts(ranked.map((session) => session.id))
+        const nextScheduledAt = engine.getNextScheduledAtBySessionIds(ranked.map((session) => session.id))
+        const sessions = ranked.map((session) => {
+            const summary = toSessionSummary(session)
+            return {
+                ...summary,
+                futureScheduledMessageCount: scheduledCounts.get(session.id) ?? 0,
+                nextScheduledAt: nextScheduledAt.get(session.id) ?? null
+            }
+        })
+
+        return c.json({ sessions, q: normalizedQuery })
+    }
+
+    app.post(
+        '/sessions/search',
+        bodyLimit({
+            maxSize: 8 * 1024,
+            onError: (c) => c.json({ error: 'Session search request too large' }, 413)
+        }),
+        async (c) => {
+            const engine = requireSyncEngine(c, getSyncEngine)
+            if (engine instanceof Response) {
+                return engine
+            }
+
+            let body: { q?: unknown; limit?: unknown } | null
+            try {
+                body = await c.req.json() as { q?: unknown; limit?: unknown }
+            } catch (error) {
+                if (error instanceof Error && error.name === 'BodyLimitError') {
+                    return c.json({ error: 'Session search request too large' }, 413)
+                }
+                body = null
+            }
+            if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+                return c.json({ error: 'Invalid body' }, 400)
+            }
+            if (body.q !== undefined && typeof body.q !== 'string') {
+                return c.json({ error: 'Invalid q' }, 400)
+            }
+            if (body.limit !== undefined && typeof body.limit !== 'number' && typeof body.limit !== 'string') {
+                return c.json({ error: 'Invalid limit' }, 400)
+            }
+
+            const qRaw = typeof body.q === 'string' ? body.q : ''
+            return respondToSessionMetadataSearch(c, engine, qRaw, body.limit)
+        }
+    )
 
     app.get('/sessions/scratchlist-status', (c) => {
         const engine = requireSyncEngine(c, getSyncEngine)
@@ -431,6 +534,130 @@ export function createSessionsRoutes(
                         .filter(Boolean)
                 )]
             return respondToSessionContentSearch(c, engine, query, limit, sessionIds)
+        }
+    )
+
+    const readConfiguredAiSearchConfig = async () => {
+        try {
+            const settings = await readSettingsOrThrowCached(getSettingsFile(getConfiguration().dataDir))
+            return {
+                agent: settings.aiSearchAgent ?? 'auto',
+                models: settings.aiSearchModels ?? {}
+            }
+        } catch {
+            return {
+                agent: 'auto' as const,
+                models: {}
+            }
+        }
+    }
+
+    app.get('/sessions/ai-search/agents', async (c) => {
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) {
+            return engine
+        }
+        const config = await readConfiguredAiSearchConfig()
+        const response = await resolveAiSearchAgents(engine, c.get('namespace'), config.agent, config.models, {
+            rankerOnly: c.req.query('rankerOnly') === '1'
+        })
+        c.header('Cache-Control', 'no-store')
+        return c.json(response)
+    })
+
+    app.post(
+        '/sessions/ai-search',
+        bodyLimit({
+            maxSize: MAX_AI_SEARCH_REQUEST_BYTES,
+            onError: (c) => c.json({ error: 'AI search request too large' }, 413)
+        }),
+        async (c) => {
+            const engine = requireSyncEngine(c, getSyncEngine)
+            if (engine instanceof Response) {
+                return engine
+            }
+
+            let rawBody: unknown = null
+            try {
+                rawBody = await c.req.json()
+            } catch (error) {
+                if (error instanceof Error && error.name === 'BodyLimitError') {
+                    return c.json({ error: 'AI search request too large' }, 413)
+                }
+                rawBody = null
+            }
+
+            const parsed = AiSessionSearchRequestSchema.safeParse(rawBody)
+            if (!parsed.success) {
+                return c.json({ error: 'Invalid AI search request' }, 400)
+            }
+            // Ranking sends no bytes until the model answers, which can take
+            // longer than the server's idle timeout.
+            c.env?.disableRequestIdleTimeout?.(c.req.raw)
+
+            const namespace = c.get('namespace')
+            const config = await readConfiguredAiSearchConfig()
+            const configuredAgent = parsed.data.agent ?? config.agent
+            try {
+                const outcome = await runAiSessionSearch(engine, {
+                    namespace,
+                    query: parsed.data.query,
+                    limit: parsed.data.limit,
+                    sessionIds: parsed.data.sessionIds,
+                    configuredAgent,
+                    configuredModels: config.models,
+                    model: parsed.data.model,
+                    expectedRanker: parsed.data.expectedRanker,
+                    signal: c.req.raw.signal
+                })
+                const matchedIds = outcome.results.map((item) => item.session.id)
+                const scheduledCounts = engine.getFutureScheduledMessageCounts(matchedIds)
+                const nextScheduledAt = engine.getNextScheduledAtBySessionIds(matchedIds)
+                const attachedJobVersions = new Map(
+                    matchedIds.map((id) => [id, engine.allocateAttachedJobVersion(id)])
+                )
+                const attachedJobs = engine.getPrimaryAttachedJobsBySessionIds(matchedIds)
+                return c.json({
+                    query: outcome.query,
+                    agent: outcome.agent,
+                    model: outcome.model,
+                    machineId: outcome.machineId,
+                    keywords: outcome.keywords,
+                    candidateCount: outcome.candidateCount,
+                    contentMatchCount: outcome.contentMatchCount,
+                    results: outcome.results.map((item) => {
+                        const summary = toSessionSummary(item.session, {
+                            attachedJob: attachedJobs.get(item.session.id) ?? null,
+                            attachedJobUpdatedAt: attachedJobVersions.get(item.session.id) ?? 0
+                        })
+                        return {
+                            session: {
+                                ...summary,
+                                futureScheduledMessageCount: scheduledCounts.get(item.session.id) ?? 0,
+                                nextScheduledAt: nextScheduledAt.get(item.session.id) ?? null
+                            },
+                            score: item.score,
+                            reason: item.reason,
+                            match: item.match
+                                ? {
+                                    messageId: item.match.messageId,
+                                    role: item.match.role,
+                                    seq: item.match.seq,
+                                    createdAt: item.match.createdAt,
+                                    snippet: item.match.snippet,
+                                    truncated: item.match.truncated
+                                }
+                                : null
+                        }
+                    })
+                })
+            } catch (error) {
+                if (error instanceof AiSessionSearchError) {
+                    return c.json({ error: error.message, code: error.code }, error.status)
+                }
+                const message = error instanceof Error ? error.message : 'AI session search failed'
+                return c.json({ error: message, code: 'failed' }, 502)
+            }
         }
     )
 
@@ -1847,6 +2074,41 @@ export function createSessionsRoutes(
 
         engine.setSessionPinMode(sessionResult.sessionId, parsed.data.mode)
         return c.json({ ok: true })
+    })
+
+    // #1717: manual unblock. Reason is required by the schema — a dismissal
+    // with no rationale is exactly what this endpoint exists to prevent.
+    app.put('/sessions/:id/blocked-ack', async (c) => {
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+
+        const sessionResult = requireSessionFromParam(c, engine)
+        if (sessionResult instanceof Response) return sessionResult
+
+        const body = await c.req.json().catch(() => null)
+        const parsed = SetSessionBlockedAckRequestSchema.safeParse(body)
+        if (!parsed.success) {
+            return c.json({ error: 'Invalid body: reason is required' }, 400)
+        }
+
+        let ack: ReturnType<typeof engine.acknowledgeSessionBlocked>
+        try {
+            ack = engine.acknowledgeSessionBlocked(
+                sessionResult.sessionId,
+                parsed.data.reason,
+                parsed.data.observedAt,
+                parsed.data.observedKey
+            )
+        } catch (error) {
+            if (error instanceof BlockedAckMissingKeyError) {
+                return c.json({ error: error.message }, 400)
+            }
+            throw error
+        }
+        if (!ack) {
+            return c.json({ error: 'Failed to acknowledge' }, 500)
+        }
+        return c.json({ ok: true, blockedAck: ack })
     })
 
     app.delete('/sessions/:id', async (c) => {

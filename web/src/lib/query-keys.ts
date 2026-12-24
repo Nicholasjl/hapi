@@ -7,6 +7,9 @@ export const queryKeys = {
     machines: ['machines'] as const,
     sqliteStorage: ['sqlite-storage'] as const,
     hubSettings: ['hub-settings'] as const,
+    aiSearchAgents: ['ai-search-agents'] as const,
+    // Nested so invalidating aiSearchAgents refreshes it too.
+    aiSearchRanker: ['ai-search-agents', 'ranker'] as const,
     passkeys: ['passkeys'] as const,
     usageSummary: (range: string, timeZone: string) => ['usage-summary', range, timeZone] as const,
     usageQuotas: ['usage-quotas'] as const,
@@ -51,4 +54,5 @@ export const queryKeys = {
     skills: (sessionId: string) => ['skills', sessionId] as const,
     scratchlist: (sessionId: string) => ['scratchlist', sessionId] as const,
     features: ['features'] as const,
+    githubCredential: ['github-credential'] as const,
 }

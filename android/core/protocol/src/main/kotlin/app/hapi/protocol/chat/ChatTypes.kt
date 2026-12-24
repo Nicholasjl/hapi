@@ -208,6 +208,17 @@ sealed class NormalizedAgentContent {
         val source: InlineMediaSource? = null,
     ) : NormalizedAgentContent()
 
+    data class DisplayLinkItem(
+        val href: String,
+        val title: String? = null,
+    )
+
+    data class DisplayLinks(
+        val urls: List<DisplayLinkItem>,
+        val uuid: String,
+        val parentUUID: String? = null,
+    ) : NormalizedAgentContent()
+
     data class CodexReviewContent(
         val review: CodexReview,
         val uuid: String,
@@ -229,6 +240,7 @@ internal fun NormalizedAgentContent.uuidOrNull(): String? = when (this) {
     is NormalizedAgentContent.ToolUse -> uuid
     is NormalizedAgentContent.ToolResult -> uuid
     is NormalizedAgentContent.GeneratedImage -> uuid
+    is NormalizedAgentContent.DisplayLinks -> uuid
     is NormalizedAgentContent.CodexReviewContent -> uuid
     is NormalizedAgentContent.Sidechain -> uuid
     is NormalizedAgentContent.Summary -> null
@@ -240,6 +252,7 @@ internal fun NormalizedAgentContent.parentUuidOrNull(): String? = when (this) {
     is NormalizedAgentContent.ToolUse -> parentUUID
     is NormalizedAgentContent.ToolResult -> parentUUID
     is NormalizedAgentContent.GeneratedImage -> parentUUID
+    is NormalizedAgentContent.DisplayLinks -> parentUUID
     is NormalizedAgentContent.CodexReviewContent -> parentUUID
     is NormalizedAgentContent.Sidechain -> parentUUID
     is NormalizedAgentContent.Summary -> null
@@ -388,6 +401,7 @@ data class ToolPermission(
     val createdAt: Long? = null,
     val completedAt: Long? = null,
     val presence: Set<String>,
+    val approvalOptions: List<String>? = null,
 ) {
     /** `{ ...this, ...seed }`. */
     fun mergedWith(seed: ToolPermission): ToolPermission = ToolPermission(
@@ -401,6 +415,7 @@ data class ToolPermission(
         date = if ("date" in seed.presence) seed.date else date,
         createdAt = if ("createdAt" in seed.presence) seed.createdAt else createdAt,
         completedAt = if ("completedAt" in seed.presence) seed.completedAt else completedAt,
+        approvalOptions = seed.approvalOptions ?: approvalOptions,
         presence = presence + seed.presence,
     )
 
@@ -560,6 +575,18 @@ class GeneratedImageBlock(
     override var meta: JsonElement?,
 ) : ChatBlock() {
     override val kind: String get() = "generated-image"
+}
+
+class DisplayLinksBlock(
+    override val id: String,
+    val localId: String?,
+    override var createdAt: Long,
+    override var invokedAt: Long?,
+    val urls: List<NormalizedAgentContent.DisplayLinkItem>,
+    override var meta: JsonElement?,
+    var roundSummary: RoundSummary? = null,
+) : ChatBlock() {
+    override val kind: String get() = "display-links"
 }
 
 class AgentEventBlock(

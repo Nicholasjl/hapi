@@ -227,34 +227,6 @@ describe('session model', () => {
         expect(merged?.model).toBe('gpt-5.4')
     })
 
-    it('deduplicates agy sessions that share an agySessionId (reopen correlation)', async () => {
-        const store = new Store(':memory:')
-        const events: SyncEvent[] = []
-        const cache = new SessionCache(store, createPublisher(events))
-
-        const oldSession = cache.getOrCreateSession(
-            'agy-dup-old',
-            { path: '/tmp/project', host: 'localhost', flavor: 'agy', agySessionId: 'brain-uuid-1' },
-            null,
-            'default'
-        )
-        const newSession = cache.getOrCreateSession(
-            'agy-dup-new',
-            { path: '/tmp/project', host: 'localhost', flavor: 'agy', agySessionId: 'brain-uuid-1' },
-            null,
-            'default'
-        )
-
-        await cache.deduplicateByAgentSessionId(newSession.id)
-
-        // The two rows sharing the brain UUID must collapse to one — reopen
-        // reactivates the archived row instead of orphaning a duplicate. Before
-        // the fix, extractAgentSessionId omitted agySessionId so it returned null
-        // and nothing merged (both rows survived).
-        const survivors = [oldSession.id, newSession.id].filter((id) => cache.getSession(id) != null)
-        expect(survivors).toHaveLength(1)
-    })
-
     it('notifies onSessionMergedAway when dedup collapses a duplicate row', async () => {
         const store = new Store(':memory:')
         const events: SyncEvent[] = []
@@ -265,13 +237,13 @@ describe('session model', () => {
 
         const oldSession = cache.getOrCreateSession(
             'agy-merge-hook-old',
-            { path: '/tmp/project', host: 'localhost', flavor: 'agy', agySessionId: 'brain-uuid-hook' },
+            { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'agy', agySessionId: 'brain-uuid-hook' },
             null,
             'default'
         )
         const newSession = cache.getOrCreateSession(
             'agy-merge-hook-new',
-            { path: '/tmp/project', host: 'localhost', flavor: 'agy', agySessionId: 'brain-uuid-hook' },
+            { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'agy', agySessionId: 'brain-uuid-hook' },
             null,
             'default'
         )
@@ -1295,13 +1267,18 @@ describe('session model', () => {
             type: 'system',
             subtype: 'background_tasks_changed',
             uuid: `snapshot-${taskIds.length}`,
-            tasks: taskIds.map((task_id) => ({ task_id, task_type: 'local_bash', description: `run ${task_id}` }))
+            tasks: taskIds.map((task_id) => ({
+                task_id,
+                task_type: 'local_bash',
+                description: `run ${task_id}`,
+                ...(task_id === 'b1' ? { callId: 'call-1' } : {})
+            }))
         })
 
         snapshot(['b1', 'b2'])
         expect(cache.getSession(session.id)?.backgroundTaskCount).toBe(2)
         expect(cache.getSession(session.id)?.backgroundTasks).toEqual([
-            { id: 'b1', type: 'local_bash', description: 'run b1' },
+            { id: 'b1', type: 'local_bash', description: 'run b1', callId: 'call-1' },
             { id: 'b2', type: 'local_bash', description: 'run b2' }
         ])
 
@@ -1325,6 +1302,10 @@ describe('session model', () => {
             .map((event) => (event as { data?: { backgroundTaskCount?: number } }).data?.backgroundTaskCount)
             .filter((count) => count !== undefined)
         ).toEqual([2, 0])
+        expect(events
+            .filter((event) => event.type === 'session-updated' && event.sessionId === session.id)
+            .flatMap((event) => (event as { data?: { backgroundTasks?: unknown[] } }).data?.backgroundTasks ?? [])
+        ).toContainEqual({ id: 'b1', type: 'local_bash', description: 'run b1', callId: 'call-1' })
     })
 
     it('records activity only for the first messages-consumed transition while retaining duplicate acknowledgements', () => {
@@ -1618,6 +1599,59 @@ describe('session model', () => {
         } finally {
             Date.now = originalDateNow
         }
+    })
+
+    it('recovers a claimed Hermes prompt stuck in dispatching after a lost messages-consumed ack on reconnect', () => {
+        const store = new Store(':memory:')
+        const webEvents: SyncEvent[] = []
+        const io = { of: () => ({ to: () => ({ emit() {} }) }) }
+        const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
+        const session = engine.getOrCreateSession(
+            'session-hermes-lost-ack',
+            { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'hermes' },
+            null,
+            'default'
+        )
+        const socket = {
+            handshake: { auth: { sessionId: session.id } },
+            handlers: new Map<string, (payload: unknown, ack?: (response: unknown) => void) => void>(),
+            on(event: string, handler: (payload: unknown, ack?: (response: unknown) => void) => void) {
+                this.handlers.set(event, handler)
+            }
+        }
+        registerSessionHandlers(socket as never, {
+            store,
+            resolveSessionAccess: () => ({ ok: true, value: store.sessions.getSessionByNamespace(session.id, 'default')! }),
+            emitAccessError: () => {},
+            onWebappEvent: (event) => webEvents.push(event)
+        })
+
+        store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'hello' } }, 'local-hermes-1')
+        const claimId = crypto.randomUUID()
+        const claimAck: unknown[] = []
+        socket.handlers.get('messages-steer-state')?.(
+            { sid: session.id, localIds: ['local-hermes-1'], state: 'dispatching', claimId },
+            (response) => claimAck.push(response)
+        )
+        expect(claimAck).toEqual([{ ok: true }])
+        expect(store.messages.lookupQueuedMessage(session.id, 'local-hermes-1').status).toBe('dispatching')
+
+        // Simulate lost messages-consumed followed by same CLI reconnecting and replaying the receipt.
+        const replayAcks: unknown[] = []
+        socket.handlers.get('messages-consumed')?.(
+            { sid: session.id, localIds: ['local-hermes-1'], claimId },
+            (response) => replayAcks.push(response)
+        )
+        socket.handlers.get('messages-consumed')?.(
+            { sid: session.id, localIds: ['local-hermes-1'], claimId },
+            (response) => replayAcks.push(response)
+        )
+
+        expect(replayAcks).toEqual([{ ok: true }, { ok: true }])
+        expect(store.messages.lookupQueuedMessage(session.id, 'local-hermes-1').status).toBe('invoked')
+        expect(webEvents.filter((event) => event.type === 'messages-consumed')).toHaveLength(1)
+        engine.stop()
+        store.close()
     })
 
     it('does not report session activity for CLI tool messages', () => {
@@ -2765,6 +2799,57 @@ describe('session model', () => {
         } finally {
             engine.stop()
         }
+    })
+
+    it('waits for a fresh native ready signal when resuming a Hermes session', async () => {
+        const store = new Store(':memory:')
+        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            const session = engine.getOrCreateSession('hermes-resume', {
+                path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'hermes', hermesSessionId: 'native'
+            }, null, 'default')
+            engine.getOrCreateMachine('machine-1', { host: 'localhost', platform: 'linux', happyCliVersion: '0.1.0' }, { status: 'running' }, 'default')
+            engine.handleMachineAlive({ machineId: 'machine-1', time: Date.now() })
+            engine.handleSessionEnd({ sid: session.id, time: Date.now() })
+            ;(engine as any).rpcGateway.spawnSession = async () => {
+                engine.handleSessionAlive({ sid: session.id, time: Date.now() })
+                return { type: 'success', sessionId: session.id }
+            }
+            ;(engine as any).waitForSessionReady = async () => 'ended'
+            expect(await engine.reopenSession(session.id, 'default')).toMatchObject({
+                type: 'error', code: 'resume_failed', message: expect.stringContaining('Hermes')
+            })
+            engine.handleSessionEnd({ sid: session.id, time: Date.now() })
+            ;(engine as any).waitForSessionReady = async () => 'timeout'
+            const stops: string[] = []
+            ;(engine as any).rpcGateway.stopRunnerSession = async (_machineId: string, id: string) => {
+                stops.push(id)
+                return 'still_alive'
+            }
+            expect(await engine.resumeSession(session.id, 'default')).toMatchObject({ type: 'error', code: 'resume_failed' })
+            expect(await engine.reopenSession(session.id, 'default')).toMatchObject({ type: 'error', code: 'resume_failed' })
+            expect(await engine.resumeSession(session.id, 'default')).toMatchObject({ type: 'error', code: 'resume_failed' })
+            expect(stops).toEqual([session.id])
+            engine.handleSessionReady({ sid: session.id, time: Date.now() })
+            expect(await engine.reopenSession(session.id, 'default')).toMatchObject({ type: 'success', resumed: false })
+        } finally { engine.stop() }
+    })
+
+    it('keeps Hermes prompts with a lost consumption ACK out of replay while preserving unsent input', () => {
+        const store = new Store(':memory:')
+        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+        try {
+            const session = engine.getOrCreateSession('hermes-ack', {
+                path: '/tmp/project', host: 'localhost', flavor: 'hermes'
+            }, null, 'default')
+            for (const localId of ['sent', 'waiting']) {
+                store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: localId } }, localId)
+            }
+            expect(store.recordSteerDeliveryState(session.id, ['sent'], 'dispatching', 'default')).toBe(true)
+            engine.handleSessionEnd({ sid: session.id, time: Date.now() })
+            expect(store.messages.lookupQueuedMessage(session.id, 'sent').status).toBe('indeterminate')
+            expect(store.messages.getImmediateQueuedLocalMessages(session.id).map(row => row.localId)).toEqual(['waiting'])
+        } finally { engine.stop() }
     })
 
     it('reopens Pi in place only after native-ready, preserving its id and history', async () => {
@@ -4411,7 +4496,7 @@ describe('session model', () => {
 
             const s1 = cache.getOrCreateSession(
                 'tag-1',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 null,
                 'default'
             )
@@ -4421,7 +4506,7 @@ describe('session model', () => {
 
             const s2 = cache.getOrCreateSession(
                 'tag-2',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 null,
                 'default'
             )
@@ -4437,30 +4522,6 @@ describe('session model', () => {
             expect(messages.length).toBeGreaterThanOrEqual(1)
         })
 
-        it('merges duplicate when copilotSessionId collides', async () => {
-            const store = new Store(':memory:')
-            const events: SyncEvent[] = []
-            const cache = new SessionCache(store, createPublisher(events))
-
-            const s1 = cache.getOrCreateSession(
-                'copilot-tag-1',
-                { path: '/tmp/project', host: 'localhost', flavor: 'copilot', copilotSessionId: 'copilot-thread-X' },
-                null,
-                'default'
-            )
-            const s2 = cache.getOrCreateSession(
-                'copilot-tag-2',
-                { path: '/tmp/project', host: 'localhost', flavor: 'copilot', copilotSessionId: 'copilot-thread-X' },
-                null,
-                'default'
-            )
-
-            await cache.deduplicateByAgentSessionId(s2.id)
-
-            expect(cache.getSession(s1.id)).toBeUndefined()
-            expect(cache.getSession(s2.id)).toBeDefined()
-        })
-
         it('preserves sessions with different agent session IDs', async () => {
             const store = new Store(':memory:')
             const events: SyncEvent[] = []
@@ -4468,13 +4529,13 @@ describe('session model', () => {
 
             const s1 = cache.getOrCreateSession(
                 'tag-1',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 null,
                 'default'
             )
             const s2 = cache.getOrCreateSession(
                 'tag-2',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-Y' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-Y' },
                 null,
                 'default'
             )
@@ -4485,55 +4546,7 @@ describe('session model', () => {
             expect(cache.getSession(s2.id)).toBeDefined()
         })
 
-        it('does not merge the same Pi session id across different machines', async () => {
-            const store = new Store(':memory:')
-            const events: SyncEvent[] = []
-            const cache = new SessionCache(store, createPublisher(events))
-            const s1 = cache.getOrCreateSession(
-                'pi-tag-1',
-                { path: '/tmp/project', host: 'one', machineId: 'machine-1', flavor: 'pi', piSessionId: 'native-pi-id' },
-                null,
-                'default'
-            )
-            const s2 = cache.getOrCreateSession(
-                'pi-tag-2',
-                { path: '/tmp/project', host: 'two', machineId: 'machine-2', flavor: 'pi', piSessionId: 'native-pi-id' },
-                null,
-                'default'
-            )
-
-            await cache.deduplicateByAgentSessionId(s2.id)
-
-            expect(cache.getSession(s1.id)).toBeDefined()
-            expect(cache.getSession(s2.id)).toBeDefined()
-            store.close()
-        })
-
-        it('does not merge the same OpenCode session id across different machines', async () => {
-            const store = new Store(':memory:')
-            const events: SyncEvent[] = []
-            const cache = new SessionCache(store, createPublisher(events))
-            const s1 = cache.getOrCreateSession(
-                'opencode-tag-1',
-                { path: '/tmp/project', host: 'one', machineId: 'machine-1', flavor: 'opencode', opencodeSessionId: 'native-opencode-id' },
-                null,
-                'default'
-            )
-            const s2 = cache.getOrCreateSession(
-                'opencode-tag-2',
-                { path: '/tmp/project', host: 'two', machineId: 'machine-2', flavor: 'opencode', opencodeSessionId: 'native-opencode-id' },
-                null,
-                'default'
-            )
-
-            await cache.deduplicateByAgentSessionId(s2.id)
-
-            expect(cache.getSession(s1.id)).toBeDefined()
-            expect(cache.getSession(s2.id)).toBeDefined()
-            store.close()
-        })
-
-        for (const [flavor, field] of [['codex', 'codexSessionId'], ['claude', 'claudeSessionId']] as const) {
+        for (const [flavor, field] of [['codex', 'codexSessionId']] as const) {
             it(`does not merge the same ${flavor} session id across different machines`, async () => {
                 const store = new Store(':memory:')
                 const events: SyncEvent[] = []
@@ -4558,7 +4571,7 @@ describe('session model', () => {
                 store.close()
             })
 
-            it(`still merges the same ${flavor} session id when one side has no machine`, async () => {
+            it(`does not merge the same ${flavor} session id when one side has no machine`, async () => {
                 const store = new Store(':memory:')
                 const events: SyncEvent[] = []
                 const cache = new SessionCache(store, createPublisher(events))
@@ -4577,7 +4590,8 @@ describe('session model', () => {
 
                 await cache.deduplicateByAgentSessionId(s2.id)
 
-                expect([cache.getSession(s1.id), cache.getSession(s2.id)].filter(Boolean)).toHaveLength(1)
+                expect(cache.getSession(s1.id)).toBeDefined()
+                expect(cache.getSession(s2.id)).toBeDefined()
                 store.close()
             })
 
@@ -4608,6 +4622,98 @@ describe('session model', () => {
             })
         }
 
+        it('merges duplicate Hermes conversations only on their owning runner', async () => {
+            const store = new Store(':memory:')
+            const cache = new SessionCache(store, createPublisher([]))
+            const create = (tag: string, machineId: string) => cache.getOrCreateSession(tag, {
+                path: '/tmp/project', host: machineId, machineId, flavor: 'hermes', hermesSessionId: 'native-id'
+            }, null, 'default')
+            const first = create('first', 'machine-1')
+            const duplicate = create('duplicate', 'machine-1')
+            const other = create('other', 'machine-2')
+
+            await cache.deduplicateByAgentSessionId(duplicate.id)
+
+            expect([first, duplicate].filter(row => cache.getSession(row.id))).toHaveLength(1)
+            expect(cache.getSession(other.id)).toBeDefined()
+            store.close()
+        })
+
+        it('runs a dedup pass whose machine and native id would join into an in-flight key', async () => {
+            const store = new Store(':memory:')
+            const cache = new SessionCache(store, createPublisher([]))
+            const create = (tag: string, machineId: string, nativeId: string) => cache.getOrCreateSession(
+                tag,
+                { path: '/tmp/project', host: 'localhost', machineId, flavor: 'cursor', cursorSessionId: nativeId },
+                null,
+                'default'
+            )
+            const west1 = create('west-1', 'runner:west', 'thread')
+            const west2 = create('west-2', 'runner:west', 'thread')
+            const runner1 = create('runner-1', 'runner', 'west:thread')
+            const runner2 = create('runner-2', 'runner', 'west:thread')
+
+            // The first pass is still merging when the second trigger arrives;
+            // the second pair must get a pass of its own.
+            const first = cache.deduplicateByAgentSessionId(west2.id)
+            const second = cache.deduplicateByAgentSessionId(runner2.id)
+            await Promise.all([first, second])
+
+            expect([west1, west2].filter((row) => cache.getSession(row.id))).toHaveLength(1)
+            expect([runner1, runner2].filter((row) => cache.getSession(row.id))).toHaveLength(1)
+            store.close()
+        })
+
+        it('uses a known flavor\'s declared id field even when the row carries a stale id from another flavor', async () => {
+            const store = new Store(':memory:')
+            const cache = new SessionCache(store, createPublisher([]))
+            const row = (tag: string, metadata: Record<string, string>) => cache.getOrCreateSession(
+                tag,
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', ...metadata },
+                null,
+                'default'
+            )
+
+            const claude = row('claude', { flavor: 'claude', claudeSessionId: 'claude-1', codexSessionId: 'codex-1' })
+            const codex = row('codex', { flavor: 'codex', codexSessionId: 'codex-1' })
+            await cache.deduplicateByAgentSessionId(claude.id)
+            expect(cache.getSession(claude.id)).toBeDefined()
+            expect(cache.getSession(codex.id)).toBeDefined()
+
+            const claudeAgain = row('claude-again', { flavor: 'claude', claudeSessionId: 'claude-1', codexSessionId: 'codex-2' })
+            const codexWithStaleClaude = row('codex-stale-claude', { flavor: 'codex', codexSessionId: 'codex-2', claudeSessionId: 'claude-1' })
+            await cache.deduplicateByAgentSessionId(claudeAgain.id)
+            expect([cache.getSession(claude.id), cache.getSession(claudeAgain.id)].filter(Boolean)).toHaveLength(1)
+            expect(cache.getSession(codexWithStaleClaude.id)).toBeDefined()
+            store.close()
+        })
+
+        it('does not merge machine-scoped duplicates when neither row has a machine id', async () => {
+            const store = new Store(':memory:')
+            const events: SyncEvent[] = []
+            const cache = new SessionCache(store, createPublisher(events))
+            const s1 = cache.getOrCreateSession(
+                'unscoped-1',
+                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-unscoped' },
+                null,
+                'default'
+            )
+            const s2 = cache.getOrCreateSession(
+                'unscoped-2',
+                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-unscoped' },
+                null,
+                'default'
+            )
+            store.messages.addMessage(s1.id, { text: 'history from s1' }, 'local-s1')
+
+            await cache.deduplicateByAgentSessionId(s2.id)
+
+            expect(cache.getSession(s1.id)).toBeDefined()
+            expect(cache.getSession(s2.id)).toBeDefined()
+            expect(store.messages.getMessages(s2.id, 100)).toHaveLength(0)
+            store.close()
+        })
+
         it('does not merge across namespaces', async () => {
             const store = new Store(':memory:')
             const events: SyncEvent[] = []
@@ -4615,19 +4721,22 @@ describe('session model', () => {
 
             const s1 = cache.getOrCreateSession(
                 'tag-1',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 null,
                 'ns1'
             )
             const s2 = cache.getOrCreateSession(
                 'tag-2',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 null,
                 'ns2'
             )
 
+            const mergeSpy = spyOn(cache, 'mergeSessions')
             await cache.deduplicateByAgentSessionId(s2.id)
 
+            expect(mergeSpy).not.toHaveBeenCalled()
+            mergeSpy.mockRestore()
             expect(cache.getSession(s1.id)).toBeDefined()
             expect(cache.getSession(s2.id)).toBeDefined()
         })
@@ -4656,7 +4765,7 @@ describe('session model', () => {
 
             const s1 = cache.getOrCreateSession(
                 'tag-1',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 {
                     requests: { 'req-from-active-duplicate': { tool: 'Bash', arguments: {} } },
                     completedRequests: {}
@@ -4669,7 +4778,7 @@ describe('session model', () => {
 
             const s2 = cache.getOrCreateSession(
                 'tag-2',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 {
                     requests: { 'req-from-target': { tool: 'Read', arguments: {} } },
                     completedRequests: {}
@@ -4757,13 +4866,13 @@ describe('session model', () => {
             try {
                 const s1 = engine.getOrCreateSession(
                     'tag-1',
-                    { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                    { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                     null,
                     'default'
                 )
                 const s2 = engine.getOrCreateSession(
                     'tag-2',
-                    { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                    { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                     null,
                     'default'
                 )
@@ -4799,13 +4908,13 @@ describe('session model', () => {
 
             const s1 = cache.getOrCreateSession(
                 'tag-1',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 null,
                 'default'
             )
             const s2 = cache.getOrCreateSession(
                 'tag-2',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 null,
                 'default'
             )
@@ -4843,7 +4952,7 @@ describe('session model', () => {
 
             const s1 = cache.getOrCreateSession(
                 'tag-1',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 {
                     requests: {
                         'req-1': { tool: 'Bash', arguments: {} },
@@ -4855,7 +4964,7 @@ describe('session model', () => {
             )
             const s2 = cache.getOrCreateSession(
                 'tag-2',
-                { path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'thread-X' },
+                { path: '/tmp/project', host: 'localhost', machineId: 'machine-1', flavor: 'codex', codexSessionId: 'thread-X' },
                 {
                     requests: {
                         'req-3': { tool: 'Bash', arguments: {} }
@@ -4882,60 +4991,82 @@ describe('session model', () => {
             expect(state.completedRequests?.['req-1']).toBeDefined()
         })
 
-        it('merges duplicate when piSessionId collides', async () => {
+        it('merges gemini id duplicates across machines', async () => {
             const store = new Store(':memory:')
-            const events: SyncEvent[] = []
-            const cache = new SessionCache(store, createPublisher(events))
-
-            const s1 = cache.getOrCreateSession(
-                'tag-1',
-                { path: '/tmp/project', host: 'localhost', flavor: 'pi', piSessionId: 'pi-sess-A' },
+            const cache = new SessionCache(store, createPublisher([]))
+            const row = (tag: string, machineId: string) => cache.getOrCreateSession(
+                tag,
+                { path: '/tmp/project', host: 'localhost', machineId, flavor: 'gemini', geminiSessionId: 'native-shared' },
                 null,
                 'default'
             )
+            const local = row('gemini-local', 'machine-1')
+            const remote = row('gemini-remote', 'machine-2')
 
-            store.messages.addMessage(s1.id, { type: 'text', text: 'hello from s1' }, 'local-1')
+            await cache.deduplicateByAgentSessionId(remote.id)
 
-            const s2 = cache.getOrCreateSession(
-                'tag-2',
-                { path: '/tmp/project', host: 'localhost', flavor: 'pi', piSessionId: 'pi-sess-A' },
-                null,
-                'default'
-            )
-
-            expect(s1.id).not.toBe(s2.id)
-
-            await cache.deduplicateByAgentSessionId(s2.id)
-
-            expect(cache.getSession(s1.id)).toBeUndefined()
-            expect(cache.getSession(s2.id)).toBeDefined()
-
-            const messages = store.messages.getMessages(s2.id, 100)
-            expect(messages.length).toBeGreaterThanOrEqual(1)
+            expect([cache.getSession(local.id), cache.getSession(remote.id)].filter(Boolean)).toHaveLength(1)
+            store.close()
         })
 
-        it('preserves sessions with different piSessionId', async () => {
+        it('keeps Kimi rows and legacy Kimi ids out of native-id dedup', async () => {
             const store = new Store(':memory:')
-            const events: SyncEvent[] = []
-            const cache = new SessionCache(store, createPublisher(events))
+            const cache = new SessionCache(store, createPublisher([]))
+            const metadata = { path: '/tmp/project', host: 'localhost', machineId: 'm1', kimiSessionId: 'kimi-1' }
+            const kimi = cache.getOrCreateSession('kimi-first', { ...metadata, flavor: 'kimi' }, null, 'default')
+            const otherKimi = cache.getOrCreateSession('kimi-second', { ...metadata, flavor: 'kimi' }, null, 'default')
+            const legacy = cache.getOrCreateSession('kimi-legacy', metadata, null, 'default')
+            const otherLegacy = cache.getOrCreateSession('kimi-other-legacy', metadata, null, 'default')
 
-            const s1 = cache.getOrCreateSession(
-                'tag-1',
-                { path: '/tmp/project', host: 'localhost', flavor: 'pi', piSessionId: 'pi-A' },
+            await cache.deduplicateByAgentSessionId(otherKimi.id)
+            await cache.deduplicateByAgentSessionId(otherLegacy.id)
+
+            expect([kimi, otherKimi, legacy, otherLegacy].filter((row) => cache.getSession(row.id))).toHaveLength(4)
+
+            const legacyCopilot = { ...metadata, copilotSessionId: 'copilot-1' }
+            const firstCopilot = cache.getOrCreateSession('legacy-copilot-first', legacyCopilot, null, 'default')
+            const secondCopilot = cache.getOrCreateSession('legacy-copilot-second', legacyCopilot, null, 'default')
+            await cache.deduplicateByAgentSessionId(secondCopilot.id)
+            expect([firstCopilot, secondCopilot].filter((row) => cache.getSession(row.id))).toHaveLength(1)
+            store.close()
+        })
+
+        it('dedups a row without a flavor by its Cursor id before a stale Antigravity id', async () => {
+            const store = new Store(':memory:')
+            const cache = new SessionCache(store, createPublisher([]))
+            const agy = cache.getOrCreateSession(
+                'agy-inactive',
+                { path: '/tmp/project', host: 'localhost', machineId: 'm1', flavor: 'agy', agySessionId: 'agy-1' },
                 null,
                 'default'
             )
-            const s2 = cache.getOrCreateSession(
-                'tag-2',
-                { path: '/tmp/project', host: 'localhost', flavor: 'pi', piSessionId: 'pi-B' },
+            const legacy = cache.getOrCreateSession(
+                'legacy-cursor',
+                { path: '/tmp/project', host: 'localhost', machineId: 'm1', cursorSessionId: 'cursor-1', agySessionId: 'agy-1' },
                 null,
                 'default'
             )
 
-            await cache.deduplicateByAgentSessionId(s2.id)
+            await cache.deduplicateByAgentSessionId(legacy.id)
 
-            expect(cache.getSession(s1.id)).toBeDefined()
-            expect(cache.getSession(s2.id)).toBeDefined()
+            expect(cache.getSession(agy.id)).toBeDefined()
+            expect(cache.getSession(legacy.id)).toBeDefined()
+            store.close()
+        })
+
+        it('dedups rows without a flavor by a Pi id on the same machine', async () => {
+            const store = new Store(':memory:')
+            const cache = new SessionCache(store, createPublisher([]))
+            const metadata = { path: '/tmp/project', host: 'localhost', machineId: 'm1', piSessionId: 'pi-1' }
+            const first = cache.getOrCreateSession('legacy-pi-first', metadata, null, 'default')
+            const second = cache.getOrCreateSession('legacy-pi-second', metadata, null, 'default')
+            const elsewhere = cache.getOrCreateSession('legacy-pi-elsewhere', { ...metadata, machineId: 'm2' }, null, 'default')
+
+            await cache.deduplicateByAgentSessionId(second.id)
+
+            expect([first, second].filter((row) => cache.getSession(row.id))).toHaveLength(1)
+            expect(cache.getSession(elsewhere.id)).toBeDefined()
+            store.close()
         })
     })
 
@@ -5838,6 +5969,408 @@ describe('session model', () => {
                 store.close()
             }
         })
+
+        it('keeps pending stop and blocks archive restore and retries on pre-heartbeat timeout and ambiguous spawn ack until runner confirms stop', async () => {
+            const store = new Store(':memory:')
+            const engine = new SyncEngine(
+                store,
+                { of: () => ({ to: () => ({ emit() {} }) }) } as never,
+                new RpcRegistry(),
+                { broadcast() {} } as never
+            )
+            try {
+                const session = engine.getOrCreateSession(
+                    'agy-pending-stop',
+                    {
+                        path: '/tmp/project',
+                        host: 'localhost',
+                        machineId: 'machine-stop',
+                        flavor: 'agy',
+                        agySessionId: 'agy-conv-stop',
+                        agyImportedAt: 1_700,
+                        lifecycleState: 'archived'
+                    },
+                    null,
+                    'default'
+                )
+                engine.getOrCreateMachine(
+                    'machine-stop',
+                    {
+                        host: 'localhost',
+                        platform: 'linux',
+                        happyCliVersion: '0.1.0',
+                        capabilities: ['local-session-import', 'agy-imported-resume']
+                    },
+                    null,
+                    'default'
+                )
+                engine.handleMachineAlive({ machineId: 'machine-stop', time: Date.now() })
+
+                let stopResult: 'stopped' | 'already_gone' | 'still_alive' | 'unknown' | 'throw' = 'still_alive'
+                let spawnCalls = 0
+                let spawnBehavior: 'pre_heartbeat_timeout' | 'ambiguous_error' | 'ok' = 'pre_heartbeat_timeout'
+                ;(engine as any).waitForSessionActive = async () => false
+                ;(engine as any).rpcGateway.stopRunnerSession = async (_machineId: string, sid: string) => {
+                    if (stopResult === 'throw') throw new Error('stop rpc failed')
+                    if (stopResult === 'stopped') {
+                        engine.handleSessionEnd({ sid, time: Date.now(), reason: 'error' })
+                    }
+                    return stopResult
+                }
+                ;(engine as any).rpcGateway.spawnSession = async () => {
+                    spawnCalls += 1
+                    if (spawnBehavior === 'ambiguous_error') {
+                        return { type: 'error', message: 'Spawn ack lost' }
+                    }
+                    if (spawnBehavior === 'ok') {
+                        engine.handleSessionAlive({ sid: session.id, time: Date.now() })
+                        engine.handleSessionReady({ sid: session.id, time: Date.now() })
+                    }
+                    return { type: 'success', sessionId: session.id }
+                }
+
+                // Pre-heartbeat timeout with still_alive keeps row non-archived and pending.
+                const timedOut = await engine.reopenSession(session.id, 'default')
+                expect(timedOut).toMatchObject({
+                    type: 'error',
+                    code: 'resume_failed',
+                    rollbackSafe: false,
+                    message: expect.stringContaining('still pending')
+                })
+                expect(engine.getSession(session.id)?.active).toBe(false)
+                expect(engine.getSession(session.id)?.metadata?.lifecycleState).toBeUndefined()
+
+                // Retry while stop RPC throws must remain blocked without calling spawnSession again.
+                stopResult = 'throw'
+                const blockedRetry = await engine.reopenSession(session.id, 'default')
+                expect(blockedRetry).toMatchObject({
+                    type: 'error',
+                    code: 'resume_failed',
+                    message: expect.stringContaining('still pending')
+                })
+                expect(spawnCalls).toBe(1)
+
+                // Once runner reports already_gone, pending clears and next attempt proceeds.
+                // Test ambiguous spawn ack (childStarted !== false) failing to stop: it must stay pending and block retry.
+                stopResult = 'already_gone'
+                spawnBehavior = 'ambiguous_error'
+                const origStop = (engine as any).rpcGateway.stopRunnerSession
+                let stopCalls = 0
+                ;(engine as any).rpcGateway.stopRunnerSession = async (machineId: string, sid: string) => {
+                    stopCalls += 1
+                    if (stopCalls === 2) stopResult = 'still_alive'
+                    return await origStop(machineId, sid)
+                }
+                const ambiguous = await engine.reopenSession(session.id, 'default')
+                expect(ambiguous).toMatchObject({ type: 'error', code: 'resume_failed', rollbackSafe: false })
+                expect(spawnCalls).toBe(2)
+
+                const blockedAfterAmbiguous = await engine.reopenSession(session.id, 'default')
+                expect(blockedAfterAmbiguous).toMatchObject({
+                    type: 'error',
+                    code: 'resume_failed',
+                    message: expect.stringContaining('still pending')
+                })
+                expect(spawnCalls).toBe(2)
+
+                // Once runner confirms stopped, retry succeeds!
+                stopResult = 'stopped'
+                spawnBehavior = 'ok'
+                ;(engine as any).waitForSessionActive = async () => true
+                ;(engine as any).waitForSessionReady = async () => 'ready'
+                const recovered = await engine.reopenSession(session.id, 'default')
+                expect(recovered).toEqual({
+                    type: 'success',
+                    sessionId: session.id,
+                    resumed: true
+                })
+                expect(spawnCalls).toBe(3)
+            } finally {
+                engine.stop()
+                store.close()
+            }
+        })
+
+        it('keeps imported AGY sessions retryable after pre-dispatch spawn disconnects while blocking ambiguous post-send failures', async () => {
+            const store = new Store(':memory:')
+            let socketMode: 'disconnected' | 'timeout' | 'success' = 'disconnected'
+            let stopCalls = 0
+            const rpcRegistry = {
+                getSocketIdForMethod: () => socketMode === 'disconnected' ? undefined : 'socket-1'
+            } as unknown as RpcRegistry
+            const io = {
+                of: () => ({
+                    to: () => ({ emit() {} }),
+                    sockets: {
+                        get: () => socketMode === 'disconnected'
+                            ? undefined
+                            : {
+                                timeout: () => ({
+                                    emitWithAck: async () => {
+                                        if (socketMode === 'timeout') {
+                                            throw new Error('operation has timed out')
+                                        }
+                                        return JSON.stringify({ type: 'success', sessionId: 'agy-presend-retry' })
+                                    }
+                                })
+                            }
+                    }
+                })
+            } as never
+            const engine = new SyncEngine(store, io, rpcRegistry, { broadcast() {} } as never)
+            try {
+                const session = engine.getOrCreateSession(
+                    'agy-presend-retry',
+                    {
+                        path: '/tmp/project',
+                        host: 'localhost',
+                        machineId: 'machine-presend',
+                        flavor: 'agy',
+                        agySessionId: 'agy-conv-presend',
+                        agyImportedAt: 1_700,
+                        lifecycleState: 'archived'
+                    },
+                    null,
+                    'default'
+                )
+                engine.getOrCreateMachine(
+                    'machine-presend',
+                    {
+                        host: 'localhost',
+                        platform: 'linux',
+                        happyCliVersion: '0.1.0',
+                        capabilities: ['local-session-import', 'agy-imported-resume']
+                    },
+                    null,
+                    'default'
+                )
+                engine.handleMachineAlive({ machineId: 'machine-presend', time: Date.now() })
+                ;(engine as any).rpcGateway.stopRunnerSession = async () => {
+                    stopCalls += 1
+                    return 'unknown'
+                }
+
+                // Pre-dispatch disconnect must not register pending stop or call stopRunnerSession.
+                const preSendFailed = await engine.reopenSession(session.id, 'default')
+                expect(preSendFailed).toMatchObject({ type: 'error', code: 'resume_failed' })
+                expect((preSendFailed as { rollbackSafe?: boolean }).rollbackSafe).not.toBe(false)
+                expect(stopCalls).toBe(0)
+                expect(engine.getSession(session.id)?.metadata?.lifecycleState).toBe('archived')
+
+                // After reconnect, post-send timeout IS ambiguous and must register pending stop.
+                socketMode = 'timeout'
+                const ambiguous = await engine.reopenSession(session.id, 'default')
+                expect(ambiguous).toMatchObject({ type: 'error', code: 'resume_failed', rollbackSafe: false })
+                expect(stopCalls).toBe(1)
+                expect(engine.getSession(session.id)?.metadata?.lifecycleState).toBeUndefined()
+
+                // Retry while runner reports unknown must stay blocked.
+                socketMode = 'success'
+                const stillBlocked = await engine.reopenSession(session.id, 'default')
+                expect(stillBlocked).toMatchObject({
+                    type: 'error',
+                    code: 'resume_failed',
+                    message: expect.stringContaining('still pending')
+                })
+                expect(stopCalls).toBe(2)
+
+                // Once pre-dispatch disconnect happens on a clean session, reconnect retries straight to success.
+                const retrySession = engine.getOrCreateSession(
+                    'agy-presend-clean',
+                    {
+                        path: '/tmp/project',
+                        host: 'localhost',
+                        machineId: 'machine-presend',
+                        flavor: 'agy',
+                        agySessionId: 'agy-conv-presend-clean',
+                        agyImportedAt: 1_700,
+                        lifecycleState: 'archived'
+                    },
+                    null,
+                    'default'
+                )
+                socketMode = 'disconnected'
+                const firstCleanFail = await engine.reopenSession(retrySession.id, 'default')
+                expect(firstCleanFail).toMatchObject({ type: 'error', code: 'resume_failed' })
+                expect(stopCalls).toBe(2)
+                expect(engine.getSession(retrySession.id)?.metadata?.lifecycleState).toBe('archived')
+
+                socketMode = 'success'
+                ;(engine as any).rpcGateway.spawnSession = async () => {
+                    engine.handleSessionAlive({ sid: retrySession.id, time: Date.now() })
+                    engine.handleSessionReady({ sid: retrySession.id, time: Date.now() })
+                    return { type: 'success', sessionId: retrySession.id }
+                }
+                const recovered = await engine.reopenSession(retrySession.id, 'default')
+                expect(recovered).toEqual({
+                    type: 'success',
+                    sessionId: retrySession.id,
+                    resumed: true
+                })
+                expect(stopCalls).toBe(2)
+            } finally {
+                engine.stop()
+                store.close()
+            }
+        })
+
+        it('verifies wrapper exit when startup heartbeats expire and return ended without session-end', async () => {
+            const store = new Store(':memory:')
+            const engine = new SyncEngine(
+                store,
+                { of: () => ({ to: () => ({ emit() {} }) }) } as never,
+                new RpcRegistry(),
+                { broadcast() {} } as never
+            )
+            try {
+                const session = engine.getOrCreateSession(
+                    'agy-heartbeat-ended',
+                    {
+                        path: '/tmp/project',
+                        host: 'localhost',
+                        machineId: 'machine-hb',
+                        flavor: 'agy',
+                        agySessionId: 'agy-conv-hb',
+                        agyImportedAt: 1_700,
+                        lifecycleState: 'archived'
+                    },
+                    null,
+                    'default'
+                )
+                engine.getOrCreateMachine(
+                    'machine-hb',
+                    {
+                        host: 'localhost',
+                        platform: 'linux',
+                        happyCliVersion: '0.1.0',
+                        capabilities: ['local-session-import', 'agy-imported-resume']
+                    },
+                    null,
+                    'default'
+                )
+                engine.handleMachineAlive({ machineId: 'machine-hb', time: Date.now() })
+
+                let stopResult: 'still_alive' | 'stopped' | 'already_gone' = 'still_alive'
+                let spawnCalls = 0
+                let emitExplicitEnd = false
+                ;(engine as any).rpcGateway.stopRunnerSession = async (_machineId: string, sid: string) => {
+                    if (stopResult === 'stopped') {
+                        engine.handleSessionEnd({ sid, time: Date.now(), reason: 'error' })
+                    }
+                    return stopResult
+                }
+                ;(engine as any).rpcGateway.spawnSession = async () => {
+                    spawnCalls += 1
+                    engine.handleSessionAlive({ sid: session.id, time: Date.now() })
+                    return { type: 'success', sessionId: session.id }
+                }
+                ;(engine as any).waitForSessionReady = async (sid: string) => {
+                    if (emitExplicitEnd) {
+                        engine.handleSessionEnd({ sid, time: Date.now(), reason: 'error' })
+                    }
+                    return 'ended'
+                }
+
+                // Simulate 30s heartbeat expiration (inactive with no handleSessionEnd): must block rollback and retry.
+                const expired = await engine.reopenSession(session.id, 'default')
+                expect(expired).toMatchObject({
+                    type: 'error',
+                    code: 'resume_failed',
+                    rollbackSafe: false,
+                    message: expect.stringContaining('without exit confirmation')
+                })
+                expect(engine.getSession(session.id)?.metadata?.lifecycleState).toBeUndefined()
+                expect(spawnCalls).toBe(1)
+
+                const blockedRetry = await engine.reopenSession(session.id, 'default')
+                expect(blockedRetry).toMatchObject({
+                    type: 'error',
+                    code: 'resume_failed',
+                    message: expect.stringContaining('still pending')
+                })
+                expect(spawnCalls).toBe(1)
+
+                // Once runner confirms stopped, retry proceeds; an explicit session-end allows normal archive rollback.
+                stopResult = 'stopped'
+                let stopCallsBeforeExplicit = 0
+                const origStop = (engine as any).rpcGateway.stopRunnerSession
+                ;(engine as any).rpcGateway.stopRunnerSession = async (machineId: string, sid: string) => {
+                    stopCallsBeforeExplicit += 1
+                    return await origStop(machineId, sid)
+                }
+                const archivedRow = store.sessions.getSessionByNamespace(session.id, 'default')!
+                store.sessions.updateSessionMetadata(
+                    session.id,
+                    { ...(archivedRow.metadata as Record<string, unknown>), lifecycleState: 'archived' },
+                    archivedRow.metadataVersion,
+                    'default'
+                )
+                ;(engine as any).sessionCache.refreshSession(session.id)
+                emitExplicitEnd = true
+                const confirmedEnd = await engine.reopenSession(session.id, 'default')
+                expect(confirmedEnd).toMatchObject({ type: 'error', code: 'resume_failed' })
+                expect((confirmedEnd as { rollbackSafe?: boolean }).rollbackSafe).not.toBe(false)
+                expect(spawnCalls).toBe(2)
+                // Only the pending-stop reconcile ran before retry; the explicit session-end did not trigger another stop RPC.
+                expect(stopCallsBeforeExplicit).toBe(1)
+                expect(engine.getSession(session.id)?.metadata?.lifecycleState).toBe('archived')
+            } finally {
+                engine.stop()
+                store.close()
+            }
+        })
+
+        it('preserves Pi model provider metadata when a configured reopen fails', async () => {
+            const store = new Store(':memory:')
+            const engine = new SyncEngine(
+                store,
+                { of: () => ({ to: () => ({ emit() {} }) }) } as never,
+                new RpcRegistry(),
+                { broadcast() {} } as never
+            )
+            try {
+                const session = engine.getOrCreateSession(
+                    'pi-reopen-provider',
+                    {
+                        path: '/tmp/project',
+                        host: 'localhost',
+                        machineId: 'machine-offline-pi',
+                        flavor: 'pi',
+                        piSessionId: 'pi-conv-1',
+                        lifecycleState: 'archived',
+                        piSelectedModel: { provider: 'openai', modelId: 'gpt-5' }
+                    },
+                    null,
+                    'default'
+                )
+                await engine.applySessionConfig(session.id, {
+                    model: { provider: 'openai', modelId: 'gpt-5' }
+                })
+
+                const failedObject = await engine.reopenSession(session.id, 'default', {
+                    model: { provider: 'anthropic', modelId: 'claude-4' }
+                })
+                expect(failedObject).toMatchObject({ type: 'error', code: 'no_machine_online' })
+                expect(engine.getSession(session.id)?.model).toBe('gpt-5')
+                expect(engine.getSession(session.id)?.metadata?.piSelectedModel).toEqual({
+                    provider: 'openai',
+                    modelId: 'gpt-5'
+                })
+
+                const failedString = await engine.reopenSession(session.id, 'default', {
+                    model: 'other-model'
+                })
+                expect(failedString).toMatchObject({ type: 'error', code: 'no_machine_online' })
+                expect(engine.getSession(session.id)?.model).toBe('gpt-5')
+                expect(engine.getSession(session.id)?.metadata?.piSelectedModel).toEqual({
+                    provider: 'openai',
+                    modelId: 'gpt-5'
+                })
+            } finally {
+                engine.stop()
+                store.close()
+            }
+        })
     })
 })
 
@@ -5900,6 +6433,28 @@ describe('DSH native-id deduplication', () => {
 
         expect(cache.getSession(a.id)).toBeDefined()
         expect(cache.getSession(b.id)).toBeDefined()
+    })
+
+    it('runs a confirmed DSH pass whose key shape matches an in-flight Gemini pass', async () => {
+        const { store, cache } = createCache()
+        const gemini = (tag: string) => cache.getOrCreateSession(
+            tag,
+            { path: '/tmp/project', host: 'localhost', machineId: 'm1', flavor: 'gemini', geminiSessionId: 'thread' },
+            null,
+            'default'
+        )
+        const gemini1 = gemini('gemini-1')
+        const gemini2 = gemini('gemini-2')
+        const dsh1 = cache.getOrCreateSession('dsh-1', confirmedMetadata('geminiSessionId', 'thread'), null, 'default')
+        const dsh2 = cache.getOrCreateSession('dsh-2', confirmedMetadata('geminiSessionId', 'thread'), null, 'default')
+
+        const first = cache.deduplicateByAgentSessionId(gemini2.id)
+        const second = cache.deduplicateByAgentSessionId(dsh2.id)
+        await Promise.all([first, second])
+
+        expect([gemini1, gemini2].filter((row) => cache.getSession(row.id))).toHaveLength(1)
+        expect([dsh1, dsh2].filter((row) => cache.getSession(row.id))).toHaveLength(1)
+        store.close()
     })
 
     it('keeps colliding machine/session tuples separate', async () => {
@@ -5993,7 +6548,7 @@ describe('DSH native-id deduplication', () => {
 
         const { cache: secondCache } = createCache()
         const codex = secondCache.getOrCreateSession('dsh-stale-codex', {
-            path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'codex-1',
+            path: '/tmp/project', host: 'localhost', flavor: 'codex', codexSessionId: 'codex-1', machineId: 'm1',
             dshSessionId: 'd1', dshConfirmedNativeId: { machineId: 'm1', sessionId: 'd1' }
         }, null, 'default')
         const dshPeer = secondCache.getOrCreateSession('dsh-stale-peer', confirmedMetadata('m1', 'd1', {

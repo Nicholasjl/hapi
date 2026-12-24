@@ -11,7 +11,6 @@ import type { AgentState } from '@/api/types'
 import { HermesRemoteLauncher } from './hermesRemoteLauncher'
 import { HermesSession } from './session'
 import { hermesModeForPreference, type HermesMode, type HermesPermissionMode } from './types'
-import { formatHermesUserMessage, hermesImageAttachmentsFor } from './utils/hermesPromptContent'
 
 export async function runHermes(opts: {
     startedBy?: 'runner' | 'terminal'
@@ -54,24 +53,28 @@ export async function runHermes(opts: {
     const sessionRef: { current: HermesSession | null } = { current: null }
     let currentPermissionMode: HermesPermissionMode = initialPermissionMode
     let currentModel: string | null | undefined = opts.model
+    let modelRevision = 0
 
     const syncSessionMode = () => {
         const active = sessionRef.current
         if (!active) return
-        active.setPermissionMode(currentPermissionMode)
         active.setModel(currentModel ?? null)
         active.pushKeepAlive()
     }
 
     session.onUserMessage((message, localId) => {
-        queue.push(
-            formatHermesUserMessage(message.content.text, message.content.attachments),
-            {
-                ...hermesModeForPreference(currentPermissionMode, currentModel),
-                ...hermesImageAttachmentsFor(message.content.attachments)
-            },
-            localId
-        )
+        if (localId && queue.hasQueuedOrInFlight(localId)) return
+        const { text, attachments } = message.content
+        const mode = {
+            ...hermesModeForPreference(currentPermissionMode, currentModel),
+            modelRevision,
+            ...(attachments?.length ? { attachments } : {})
+        }
+        if (attachments?.length || text.trimStart().startsWith('/')) {
+            queue.pushIsolated(text, mode, localId)
+        } else {
+            queue.push(text, mode, localId)
+        }
     })
     session.onCancelQueuedMessage((localId) => queue.cancelByLocalId(localId))
 
@@ -81,9 +84,15 @@ export async function runHermes(opts: {
         modelMode: 'nullable',
         modelReasoningEffortMode: 'ignore',
         effortMode: 'ignore',
-        onApply: (config) => {
-            if (config.permissionMode !== undefined) currentPermissionMode = config.permissionMode
-            if (config.model !== undefined) currentModel = config.model
+        onApply: async (config) => {
+            if (config.permissionMode !== undefined) {
+                await launcher.applyPermissionMode(config.permissionMode)
+                currentPermissionMode = config.permissionMode
+            }
+            if (config.model !== undefined) {
+                currentModel = config.model
+                modelRevision++
+            }
         },
         onAfterApply: syncSessionMode
     })
@@ -110,21 +119,15 @@ export async function runHermes(opts: {
         onModeChange: () => {},
         startedBy
     })
+    const syncModel = (model: string | null, revision = 0) => {
+        if (modelRevision !== revision) return
+        currentModel = model ?? undefined
+        syncSessionMode()
+    }
     const launcher = new HermesRemoteLauncher(hermesSession, {
         model: opts.model,
-        permissionMode: initialPermissionMode,
-        onModelRollback: (model) => {
-            currentModel = model ?? undefined
-            syncSessionMode()
-        },
-        onPermissionModeRollback: (mode) => {
-            currentPermissionMode = mode
-            syncSessionMode()
-        },
-        onConfigDiscovered: (model) => {
-            currentModel = model ?? undefined
-            syncSessionMode()
-        }
+        onModelRollback: syncModel,
+        onConfigDiscovered: syncModel
     })
     sessionRef.current = hermesSession
 

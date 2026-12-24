@@ -28,10 +28,15 @@ import {
     type PrepareCursorImportRpcResponse
 } from '@hapi/protocol/apiTypes'
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods'
-import { RUNNER_CAPABILITIES } from '@hapi/protocol'
+import {
+    RUNNER_CAPABILITIES,
+    RunAiSearchPromptRequestSchema,
+    type RunAiSearchPromptResponse
+} from '@hapi/protocol'
 import type { RunnerState, Machine, MachineMetadata } from './types'
 import { RunnerStateSchema, MachineMetadataSchema } from './types'
 import { getInstalledCliMtimeMs } from '@/runner/controlClient'
+import { runAiSearchPrompt } from '@/modules/aiSessionSearch/runAiSearchPrompt'
 import { backoff } from '@/utils/time'
 import { getInvokedCwd } from '@/utils/invokedCwd'
 import { RpcHandlerManager } from './rpc/RpcHandlerManager'
@@ -226,6 +231,14 @@ export class ApiMachineClient {
         this.rpcHandlerManager.registerHandler<unknown, AgentAvailabilityResponse>(
             RPC_METHODS.AgentAvailability,
             async () => getAgentAvailabilityResponse()
+        )
+
+        this.rpcHandlerManager.registerHandler<unknown, RunAiSearchPromptResponse>(
+            RPC_METHODS.RunAiSearchPrompt,
+            async (params, signal) => {
+                const parsed = RunAiSearchPromptRequestSchema.parse(params)
+                return await runAiSearchPrompt(parsed, { signal })
+            }
         )
 
         this.rpcHandlerManager.registerHandler(
@@ -696,6 +709,9 @@ export class ApiMachineClient {
                         errorMessage: result.errorMessage,
                         code: result.code,
                         agent: result.agent,
+                        // Only an explicit false lets the hub delete the
+                        // preallocated stub; omitted means a child may exist.
+                        ...(result.childStarted === false ? { childStarted: false } : {}),
                     }
             }
         })
@@ -893,8 +909,12 @@ export class ApiMachineClient {
             this.stopKeepAlive()
         })
 
-        this.socket.on('rpc-request', async (data: { method: string; params: string }, callback: (response: string) => void) => {
+        this.socket.on('rpc-request', async (data: { method: string; params: string; requestId?: string }, callback: (response: string) => void) => {
             callback(await this.rpcHandlerManager.handleRequest(data))
+        })
+
+        this.socket.on('rpc-cancel', ({ requestId }) => {
+            this.rpcHandlerManager.cancelRequest(requestId)
         })
 
         this.socket.on('update', (data: Update) => {

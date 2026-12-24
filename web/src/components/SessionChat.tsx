@@ -67,13 +67,14 @@ import { formatRelativeTime } from '@/lib/relativeTime'
 import { ScratchlistMigrationBanner } from '@/components/AssistantChat/ScratchlistMigrationBanner'
 import { assignThreadMessageIds, findLatestCompletedBoundaryId, useHappyRuntime } from '@/lib/assistant-runtime'
 import { resolveAssistantForkPointsForCanonicalBlocks } from '@/lib/assistant-fork-points'
+import { useStableForkPoints } from '@/lib/stable-entries'
 import {
     getRestoredComposerSendIntent,
     resolveMessageDeliveryMode,
     type ComposerSendIntent,
 } from '@/lib/messageDelivery'
 import type { MessageDeliveryMode } from '@hapi/protocol'
-import { hasActiveSteeringTurn } from '@hapi/protocol'
+import { getArchivedFork, hasActiveSteeringTurn } from '@hapi/protocol'
 import { AGY_MODEL_LABELS, AGY_MODEL_PRESETS, getAgyModelChoices, splitAgyModelSelection, getClaudeEffortLevelsForModel, resolveClaudeEffortForModel } from '@hapi/protocol'
 import { getClaudeCatalogOptions } from '@/components/AssistantChat/modelOptions'
 import { createAttachmentAdapter } from '@/lib/attachmentAdapter'
@@ -1371,6 +1372,7 @@ function SessionChatInner(props: SessionChatProps) {
     const hermesModelsState = useHermesModelsForSession({
         api: props.api,
         sessionId: props.session.id,
+        catalogRevision: props.session.metadata?.hermesCatalogRevision,
         enabled: agentFlavor === 'hermes' && props.session.active
     })
     const hermesModelOptions = useMemo(() => (
@@ -1926,7 +1928,7 @@ function SessionChatInner(props: SessionChatProps) {
             isRunning: props.session.thinking }
     )
 
-    const assistantForkPoints = useMemo(
+    const computedForkPoints = useMemo(
         // Resolve against the canonical thread: concise filtering hides
         // compact-summary/system/CLI boundaries and would bridge an
         // assistant fork point across them.
@@ -1940,6 +1942,16 @@ function SessionChatInner(props: SessionChatProps) {
         [reconciled.blocks, props.hasMoreMessages, toolGroupingMode, codexExplorationCollapsed,
             props.session.metadata?.conversationHistoryPoints]
     )
+    const assistantForkPoints = useStableForkPoints(computedForkPoints)
+    const handleContinuePlan = useCallback(() => {
+        focusComposerRef.current?.()
+    }, [])
+    const handleBranchConversation = useCallback((messageLocalId?: string, messageId?: string) => {
+        setBranchPoint({ messageLocalId, messageId })
+    }, [])
+    const canBranchConversation = Boolean(props.session.metadata?.machineId)
+        && (!props.session.active || !controlledByUser)
+        && ['claude', 'codex'].includes(props.session.metadata?.flavor ?? 'claude')
     const isLatestCompletedBoundary = useCallback((messageId: string) => {
         return latestCompletedBoundaryId === messageId
     }, [latestCompletedBoundaryId])
@@ -2509,14 +2521,13 @@ function SessionChatInner(props: SessionChatProps) {
                         sessionId={props.session.id}
                         metadata={props.session.metadata}
                         disabled={sessionInactive}
-                        allowInactiveFork={sessionInactive && props.session.metadata?.flavor === 'codex'
+                        allowInactiveFork={sessionInactive && getArchivedFork(props.session.metadata?.flavor) === 'codex-runner'
                             && Boolean(props.session.metadata?.codexSessionId && props.session.metadata?.machineId)}
                         onRefresh={props.onRefresh}
                         onRetryMessage={props.onRetryMessage}
-                        onContinuePlan={() => focusComposerRef.current?.()}
+                        onContinuePlan={handleContinuePlan}
                         historyActionPending={forkFlow.loading || historyActionPending}
-                        onBranchConversation={Boolean(props.session.metadata?.machineId) && (!props.session.active || !controlledByUser) && ['claude', 'codex'].includes(props.session.metadata?.flavor ?? 'claude')
-                            ? (messageLocalId, messageId) => setBranchPoint({ messageLocalId, messageId }) : undefined}
+                        onBranchConversation={canBranchConversation ? handleBranchConversation : undefined}
                         onForkConversation={controlledByUser && !sessionInactive ? undefined : onForkConversation}
                         onRewindConversation={controlledByUser ? undefined : onRewindConversation}
                         isLatestCompletedBoundary={isLatestCompletedBoundary}
@@ -2622,7 +2633,7 @@ function SessionChatInner(props: SessionChatProps) {
                                     // Restore the schedule so the clock button re-activates
                                     updatePendingSchedule(restored)
                                 }}
-                                deliveryActive={props.session.active && props.session.thinking}
+                                deliveryActive={props.session.active && (props.session.thinking || agentFlavor === 'hermes')}
                                 canSteer={props.session.active && props.session.thinking
                                     && hasActiveSteeringTurn(props.session)
                                     && !controlledByUser}
@@ -2783,6 +2794,10 @@ function SessionChatInner(props: SessionChatProps) {
                                         : undefined)
                                     : agentFlavor === 'pi'
                                         ? (props.session.active && !piModelsState.error ? handleModelChange : undefined)
+                                        : agentFlavor === 'hermes'
+                                            ? (props.session.active && hermesModelOptions && !hermesModelsState.error
+                                                ? handleModelChange
+                                                : undefined)
                                         : agentFlavor === 'grok'
                                             ? (props.session.active && !controlledByUser && !grokModelsState.error
                                                 ? handleModelChange

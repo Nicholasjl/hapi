@@ -31,12 +31,53 @@ describe('SessionListSearch content scope', () => {
         expect(onSearchModeChange).toHaveBeenCalledWith('content')
     })
 
-    it('flips back to metadata scope from content scope', () => {
+    it('cycles from content scope to ai scope and back to metadata', () => {
         const onSearchModeChange = vi.fn()
-        renderSearch({ searchMode: 'content', onSearchModeChange })
+        const { rerender } = renderSearch({ searchMode: 'content', onSearchModeChange })
 
         fireEvent.click(screen.getByTestId('session-list-search-scope'))
-        expect(onSearchModeChange).toHaveBeenCalledWith('metadata')
+        expect(onSearchModeChange).toHaveBeenCalledWith('ai')
+
+        rerender(
+            <I18nProvider>
+                <SessionListSearch
+                    value="fix timeout"
+                    onChange={vi.fn()}
+                    expanded={true}
+                    onExpandedChange={vi.fn()}
+                    searchMode="ai"
+                    onSearchModeChange={onSearchModeChange}
+                />
+            </I18nProvider>
+        )
+        fireEvent.click(screen.getByTestId('session-list-search-scope'))
+        expect(onSearchModeChange).toHaveBeenLastCalledWith('metadata')
+    })
+
+    it('submits AI search on Enter and via the inline submit button', () => {
+        const onSubmitAiSearch = vi.fn()
+        renderSearch({
+            searchMode: 'ai',
+            value: 'fix agy timeout',
+            onSubmitAiSearch
+        })
+
+        fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter' })
+        expect(onSubmitAiSearch).toHaveBeenCalledTimes(1)
+
+        fireEvent.click(screen.getByTestId('session-list-ai-search-submit'))
+        expect(onSubmitAiSearch).toHaveBeenCalledTimes(2)
+    })
+
+    it.each([
+        ['isComposing', { isComposing: true }],
+        ['keyCode 229', { keyCode: 229 }]
+    ])('does not submit AI search while an IME is composing (%s)', (_label, init) => {
+        const onSubmitAiSearch = vi.fn()
+        renderSearch({ searchMode: 'ai', value: '超时', onSubmitAiSearch })
+
+        fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter', ...init })
+        expect(onSubmitAiSearch).not.toHaveBeenCalled()
     })
 
     it('names the real scopes instead of Default/Content chrome labels', () => {
@@ -53,7 +94,13 @@ describe('SessionListSearch content scope', () => {
         renderSearch({ searchMode: 'content' })
         const contentScope = screen.getAllByTestId('session-list-search-scope')[1]!
         expect(contentScope.getAttribute('title')).toBe(
-            'Searching message text inside sessions. Switch to Session details'
+            'Searching message text inside sessions. Switch to AI search'
+        )
+
+        renderSearch({ searchMode: 'ai' })
+        const aiScope = screen.getAllByTestId('session-list-search-scope')[2]!
+        expect(aiScope.getAttribute('title')).toBe(
+            'Single-turn AI search across session details and message index (press Enter). Switch to Session details'
         )
     })
 
@@ -93,6 +140,7 @@ describe('SessionListSearch content scope', () => {
 describe('SessionListSearch content-scope FUE', () => {
     afterEach(() => {
         window.localStorage.removeItem('hapi.fue.v1.session-list-search-scope')
+        window.localStorage.removeItem('hapi.fue.v1.session-list-ai-search')
     })
 
     it('shows a pulsing FUE dot on the scope toggle until acknowledged', () => {
@@ -122,6 +170,20 @@ describe('SessionListSearch content-scope FUE', () => {
         expect(screen.queryByRole('dialog', { name: 'New: search message text' })).not.toBeInTheDocument()
     })
 
+    it('shows the AI session search FUE callout when entering ai mode for the first time', () => {
+        window.localStorage.setItem('hapi.fue.v1.session-list-search-scope', '1')
+        const onSearchModeChange = vi.fn()
+        renderSearch({ searchMode: 'content', onSearchModeChange })
+
+        fireEvent.click(screen.getByTestId('session-list-search-scope'))
+
+        expect(onSearchModeChange).toHaveBeenCalledWith('ai')
+        expect(screen.getByRole('dialog', { name: 'New: AI session search' })).toBeInTheDocument()
+        expect(screen.getByRole('link', { name: 'Choose agent & model' })).toHaveAttribute('href', '/settings/general#ai-search')
+        fireEvent.click(screen.getByRole('button', { name: 'Got it' }))
+        expect(window.localStorage.getItem('hapi.fue.v1.session-list-ai-search')).toBe('1')
+    })
+
     it('does not collapse the search bar when focus moves into the portaled callout', () => {
         const onExpandedChange = vi.fn()
         renderSearch({ onExpandedChange })
@@ -135,5 +197,43 @@ describe('SessionListSearch content-scope FUE', () => {
         fireEvent.blur(screen.getByTestId('session-list-search'), { relatedTarget: gotIt })
 
         expect(onExpandedChange).not.toHaveBeenCalledWith(false)
+    })
+})
+
+describe('SessionListSearch match mode (tiann/hapi#3008)', () => {
+    it('renders icon-only with no visible label in the default mode', () => {
+        renderSearch({ searchMatchMode: 'default', onSearchMatchModeChange: vi.fn() })
+
+        const button = screen.getByTestId('session-list-search-match-mode')
+        expect(button).toHaveTextContent('')
+        expect(button).toHaveAttribute('title', 'Search scope')
+    })
+
+    it('shows the label once exclude is active, satisfying the visibility invariant', () => {
+        renderSearch({ searchMatchMode: 'exclude', onSearchMatchModeChange: vi.fn() })
+
+        const button = screen.getByTestId('session-list-search-match-mode')
+        expect(button).toHaveTextContent('Exclude')
+        expect(button).toHaveAttribute('title', 'Exclude')
+    })
+
+    // Characterization, not a regression guard for #3008: this gating
+    // (`canChangeSearchMatchMode`) predates the icon-only change and passes
+    // identically before and after it. Kept so the gate doesn't silently
+    // regress, but it isn't evidence the footprint fix works.
+    it('does not render the control at all when the caller has not wired a change handler', () => {
+        renderSearch({ searchMatchMode: 'default', onSearchMatchModeChange: undefined })
+
+        expect(screen.queryByTestId('session-list-search-match-mode')).not.toBeInTheDocument()
+    })
+
+    it('opens the mode menu and switches to exclude on selection', () => {
+        const onSearchMatchModeChange = vi.fn()
+        renderSearch({ searchMatchMode: 'default', onSearchMatchModeChange })
+
+        fireEvent.click(screen.getByTestId('session-list-search-match-mode'))
+        fireEvent.click(screen.getByRole('button', { name: 'Exclude', pressed: false }))
+
+        expect(onSearchMatchModeChange).toHaveBeenCalledWith('exclude')
     })
 })
