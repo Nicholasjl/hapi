@@ -4,7 +4,12 @@ import { createHash } from 'node:crypto';
 import type { ApiSessionClient } from '@/api/apiSession';
 import type { Metadata } from '@/api/types';
 import { normalizeSessionDisplayTitle } from '@/agent/sessionDisplayRename';
-import { registerGeneratedImageFromPath } from '@/modules/common/generatedImages';
+import {
+    recordPublishedGeneratedImageRef,
+    registerGeneratedImageFromPath,
+    resolvePublishedGeneratedImage,
+    waitForGeneratedImagePersistence,
+} from '@/modules/common/generatedImages';
 import { AppServerEventConverter } from '../utils/appServerEventConverter';
 import { record, string } from './gateway';
 import { codexPlanProposalId } from './plan';
@@ -140,14 +145,59 @@ export class SharedCodexProjection {
         this.summaryThread = { id: string(id), path: string(path) };
     }
 
-    private send(body: Record<string, unknown>, key: string): void {
+    private send(body: Record<string, unknown>, key: string, options?: { legacyGeneratedImageId?: string }): void {
         if (this.emitted.has(key)) return;
         this.emitted.add(key);
         const id = `codex:${this.threadId}:${key}`;
-        this.session.sendAgentMessage(this.parentThreadId && !String(body.type).startsWith('agent-run-') ? {
+        const payload = this.parentThreadId && !String(body.type).startsWith('agent-run-') ? {
             type: 'agent-run-trace', agentId: this.threadId, cardId: `codex-agent:${this.threadId}`, message: { ...body, id }, id,
             scope: { role: 'child', threadId: this.threadId, parentThreadId: this.parentThreadId }, scope_role: 'child'
-        } : { ...body, id }, id);
+        } : { ...body, id };
+        if (options?.legacyGeneratedImageId) {
+            this.session.sendAgentMessage(payload, id, options);
+        } else {
+            this.session.sendAgentMessage(payload, id);
+        }
+    }
+
+    private async projectPathImage(
+        args: {
+            path: string;
+            key: string;
+            fileName?: string | null;
+            source?: Record<string, unknown>;
+        },
+        send: (body: Record<string, unknown>, key: string, options?: { legacyGeneratedImageId?: string }) => void,
+    ): Promise<void> {
+        if (this.emitted.has(args.key)) return;
+        const legacyId = createHash('sha256').update(`${this.threadId}:${args.key}`).digest('hex');
+        const existing = await resolvePublishedGeneratedImage(legacyId, this.session.sessionId);
+        const image = existing ?? await registerGeneratedImageFromPath({
+            path: args.path,
+            id: legacyId,
+            fileName: args.fileName,
+            sessionId: this.session.sessionId,
+            contentAddressed: true,
+        });
+        if (!image) return;
+        const shouldMigrate = image.id !== legacyId;
+        const persisted = shouldMigrate
+            ? await waitForGeneratedImagePersistence(image.id, this.session.sessionId)
+            : false;
+        if (!existing && shouldMigrate && persisted) {
+            await recordPublishedGeneratedImageRef(legacyId, image.id, this.session.sessionId);
+        }
+        send(
+            {
+                type: 'generated-image',
+                imageId: image.id,
+                fileName: image.fileName,
+                mimeType: image.mimeType,
+                ...(args.source ? { source: args.source } : {}),
+            },
+            args.key,
+            shouldMigrate && persisted ? { legacyGeneratedImageId: legacyId } : undefined,
+        );
     }
 
     private projectChildLifecycle(method: 'turn/started' | 'turn/completed', turn: Record<string, unknown>, turnId: string | undefined, fromHistory: boolean): void {
@@ -227,9 +277,9 @@ export class SharedCodexProjection {
         const p = record(params);
         const item = record(p.item);
         const turnId = string(p.turnId) ?? string(record(p.turn).id);
-        const send = (body: Record<string, unknown>, key: string) => this.send({
+        const send = (body: Record<string, unknown>, key: string, options?: { legacyGeneratedImageId?: string }) => this.send({
             ...body, ...(turnId ? { turn_id: turnId } : {})
-        }, key);
+        }, key, options);
         const asyncQuestions = asyncQuestionsForItem(this.threadId, item);
         if (asyncQuestions.length) {
             if (method === 'item/completed') {
@@ -348,14 +398,19 @@ export class SharedCodexProjection {
                 send({ type: 'tool-call', name: 'update_plan', callId, input: { plan: event.plan, source: 'codex' } }, key);
                 send({ type: 'tool-call-result', callId, output: { plan: event.plan, source: 'codex', status: 'updated' } }, `${key}:result`);
             } else if (event.type === 'generated_image' && typeof event.saved_path === 'string') {
-                const image = await registerGeneratedImageFromPath({ path: event.saved_path, id: createHash('sha256').update(`${this.threadId}:${key}`).digest('hex'), fileName: string(event.file_name) });
-                if (image) send({ type: 'generated-image', imageId: image.id, fileName: image.fileName, mimeType: image.mimeType }, key);
+                await this.projectPathImage(
+                    { path: event.saved_path, key, fileName: string(event.file_name) },
+                    send,
+                );
             } else if (event.type === 'viewed_image' && typeof event.path === 'string') {
-                const image = await registerGeneratedImageFromPath({ path: event.path, id: createHash('sha256').update(`${this.threadId}:${key}`).digest('hex') });
-                if (image) send({
-                    type: 'generated-image', imageId: image.id, fileName: image.fileName, mimeType: image.mimeType,
-                    source: { ingress: 'tool_result', flavor: 'codex', toolName: 'view_image', ...(callId ? { toolCallId: callId } : {}) }
-                }, key);
+                await this.projectPathImage(
+                    {
+                        path: event.path,
+                        key,
+                        source: { ingress: 'tool_result', flavor: 'codex', toolName: 'view_image', ...(callId ? { toolCallId: callId } : {}) },
+                    },
+                    send,
+                );
             } else if (event.type === 'task_failed') {
                 // A status-only snapshot should not add a generic error before
                 // the queued native completion supplies the actual failure.
