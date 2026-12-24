@@ -406,7 +406,6 @@ export function buildAiSearchCandidates(
     candidateSessions: AiSessionSearchCandidateSession[]
     contentMatches: AiSessionSearchCandidateMatch[]
     matchesByKey: Map<string, MessageContentSearchMatch>
-    bestMatchBySessionId: Map<string, MessageContentSearchMatch>
 } {
     const scopeSet = scopedSessionIds ? new Set(scopedSessionIds) : null
     const scopedSessions = scopeSet
@@ -448,7 +447,6 @@ export function buildAiSearchCandidates(
     //    terms cannot crowd out a rare identifier.
     hitsByTerm.sort((a, b) => a.length - b.length)
     const matchesByKey = new Map<string, MessageContentSearchMatch>()
-    const bestMatchBySessionId = new Map<string, MessageContentSearchMatch>()
     for (let rank = 0; rank < PER_KEYWORD_CONTENT_LIMIT; rank += 1) {
         for (const hits of hitsByTerm) {
             const hit = hits[rank]
@@ -456,9 +454,6 @@ export function buildAiSearchCandidates(
             const key = `${hit.sessionId}:${hit.messageId}`
             if (!matchesByKey.has(key) && matchesByKey.size < MAX_CONTENT_MATCHES) {
                 matchesByKey.set(key, hit)
-            }
-            if (!bestMatchBySessionId.has(hit.sessionId)) {
-                bestMatchBySessionId.set(hit.sessionId, hit)
             }
         }
     }
@@ -510,8 +505,7 @@ export function buildAiSearchCandidates(
         keywords,
         candidateSessions,
         contentMatches,
-        matchesByKey,
-        bestMatchBySessionId
+        matchesByKey
     }
 }
 
@@ -524,7 +518,6 @@ export async function runAiSessionSearch(
         sessionIds?: readonly string[]
         configuredAgent?: AiSearchAgentSetting
         configuredModels?: AiSearchModels
-        model?: string
         expectedRanker?: AiSearchExpectedRanker
         timeoutMs?: number
         signal?: AbortSignal
@@ -572,8 +565,7 @@ export async function runAiSessionSearch(
         ? availability.agents.find((entry) => entry.agent === targetAgent)
         : undefined
     const targetModel = targetAgent
-        ? (normalizeAiSearchModel(options.model)
-            ?? configuredModels[targetAgent]
+        ? (configuredModels[targetAgent]
             ?? (targetAgent === AI_SEARCH_PROVIDER_AGENT ? providerConfig?.model : undefined))
         : undefined
     const targetMachineId = targetAgent === AI_SEARCH_PROVIDER_AGENT
@@ -718,15 +710,14 @@ export async function runAiSessionSearch(
     const results = parsed.flatMap((entry) => {
         const session = sessionsById.get(entry.sessionId)
         if (!session) return []
-        const exactMatch = entry.messageId
-            ? candidates.matchesByKey.get(`${entry.sessionId}:${entry.messageId}`) ?? null
-            : null
-        const fallbackMatch = candidates.bestMatchBySessionId.get(entry.sessionId) ?? null
         return [{
             session,
             score: entry.score,
             reason: entry.reason,
-            match: exactMatch ?? fallbackMatch
+            // Only a message the ranker cited; a keyword hit is not its evidence.
+            match: entry.messageId
+                ? candidates.matchesByKey.get(`${entry.sessionId}:${entry.messageId}`) ?? null
+                : null
         }]
     })
 

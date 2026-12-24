@@ -4,7 +4,7 @@ import * as Popover from '@radix-ui/react-popover'
 import { SessionListScrollAnchor } from './SessionListScrollAnchor'
 import type { AiSessionSearchResponse, SessionContentSearchResponse, SessionSummary } from '@/types/api'
 import { ApiError, type ApiClient } from '@/api/client'
-import { AI_SEARCH_PROVIDER_MISCONFIGURED, type AiSearchExpectedRanker } from '@hapi/protocol'
+import { AI_SEARCH_MAX_QUERY_CHARACTERS, AI_SEARCH_PROVIDER_MISCONFIGURED, type AiSearchExpectedRanker } from '@hapi/protocol'
 import { collectGroupMembers, layoutSessionGroups, summarizeGroupMembers } from '@/lib/sessionGroups'
 import { canDissolveGroup, DissolveGroupDialog } from '@/components/DissolveGroupDialog'
 import {
@@ -1600,6 +1600,7 @@ export function SessionListSearch(props: {
     onSearchModeChange?: (mode: 'metadata' | 'content' | 'ai') => void
     onSubmitAiSearch?: () => void
     aiSearchLoading?: boolean
+    canConfigureAiSearch?: boolean
     searchMatchMode?: SessionSearchMode
     onSearchMatchModeChange?: (mode: SessionSearchMode) => void
     /** Minimum width of icon + clear. Query text may shrink; these may not. */
@@ -1801,13 +1802,15 @@ export function SessionListSearch(props: {
                     body={(
                         <div className="space-y-1.5">
                             <p>{t('sessions.search.ai.fueBody')}</p>
-                            <a
-                                href="/settings/general#ai-search"
-                                onClick={() => aiSearchFue.dismiss()}
-                                className="inline-block font-medium text-[var(--app-link)] underline underline-offset-2"
-                            >
-                                {t('sessions.search.ai.configureLink')}
-                            </a>
+                            {props.canConfigureAiSearch ? (
+                                <a
+                                    href="/settings/general#ai-search"
+                                    onClick={() => aiSearchFue.dismiss()}
+                                    className="inline-block font-medium text-[var(--app-link)] underline underline-offset-2"
+                                >
+                                    {t('sessions.search.ai.changeLink')}
+                                </a>
+                            ) : null}
                         </div>
                     )}
                     onDismiss={aiSearchFue.dismiss}
@@ -2036,7 +2039,7 @@ export function SessionListSearch(props: {
                     <button
                         type="button"
                         data-testid="session-list-ai-search-submit"
-                        disabled={props.aiSearchLoading}
+                        disabled={props.aiSearchLoading || props.value.trim().length > AI_SEARCH_MAX_QUERY_CHARACTERS}
                         onClick={() => props.onSubmitAiSearch?.()}
                         className="flex min-h-[48px] min-w-[44px] shrink-0 items-center justify-center border-l border-[var(--app-border)] text-[var(--app-link)] transition-colors hover:bg-[var(--app-subtle-bg)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)] focus-visible:ring-inset"
                         title={t('sessions.search.ai.submit')}
@@ -3009,6 +3012,8 @@ export function SessionList(props: {
     api: ApiClient | null
     titleSuggestionAvailable?: boolean
     machineLabelsById?: Record<string, string>
+    /** Only the hub owner can open the AI search settings. */
+    isHubOwner?: boolean
     machinesById?: Record<string, Machine>
     selectedSessionId?: string | null
 }) {
@@ -3317,6 +3322,7 @@ export function SessionList(props: {
     // out so that new or updated sessions do not discard it.
     // The ranker sees the query as typed: case can tell identifiers apart.
     const aiSearchQuery = searchQuery.trim()
+    const aiSearchTooLong = aiSearchQuery.length > AI_SEARCH_MAX_QUERY_CHARACTERS
     const aiSearchKey = JSON.stringify([
         aiSearchQuery, machineFilter, timeRange?.start, timeRange?.end, listView.status, listView.unreadOnly,
         showActiveOnly, showWorkingOnly, showScratchlistOnly, showBlockedOnly
@@ -3789,7 +3795,7 @@ export function SessionList(props: {
 
     const runAiSearch = useCallback(() => {
         const query = aiSearchQuery
-        if (!api || !query) return
+        if (!api || !query || aiSearchTooLong) return
         // Nothing is sent until the hint has named the recipient.
         if (!aiSearchRanker) {
             void refetchAiSearchAgents({ cancelRefetch: false })
@@ -3834,7 +3840,7 @@ export function SessionList(props: {
             .finally(() => {
                 if (!controller.signal.aborted) setAiSearchLoading(false)
             })
-    }, [aiSearchKey, aiSearchQuery, aiSearchRanker, api, contentSearchSessionIds, refetchAiSearchAgents, t])
+    }, [aiSearchKey, aiSearchQuery, aiSearchRanker, aiSearchTooLong, api, contentSearchSessionIds, refetchAiSearchAgents, t])
 
     // Apply the session lens after search/time and before machine scope — so
     // machineFilters (from allSessions) stay stable. Filtering into allSessions
@@ -5683,6 +5689,7 @@ export function SessionList(props: {
                             onSearchModeChange={setSearchMode}
                             onSubmitAiSearch={runAiSearch}
                             aiSearchLoading={aiSearchLoading || aiSearchAgentsQuery.isLoading}
+                            canConfigureAiSearch={props.isHubOwner}
                             searchMatchMode={searchMatchMode}
                             onSearchMatchModeChange={setSearchMatchMode}
                             chromeMinPx={searchQuery.length > 0 ? searchChromePx : 0}
@@ -6000,8 +6007,29 @@ export function SessionList(props: {
                                 {t('sessions.search.ai.rankerChanged')}
                             </p>
                         ) : null}
+                        {aiSearchTooLong ? (
+                            <p role="alert" className="font-medium text-[var(--app-fg)]">
+                                {t('sessions.search.ai.tooLong', {
+                                    count: aiSearchQuery.length,
+                                    max: AI_SEARCH_MAX_QUERY_CHARACTERS
+                                })}
+                            </p>
+                        ) : null}
                         <p data-testid="ai-search-disclosure" className="text-[var(--app-hint)]">
                             {aiSearchDisclosure}
+                            {props.isHubOwner && aiSearchAgentsQuery.data ? (
+                                <>
+                                    {' '}
+                                    <a
+                                        href="/settings/general#ai-search"
+                                        className="whitespace-nowrap text-[var(--app-link)] underline underline-offset-2"
+                                    >
+                                        {t(aiSearchRanker
+                                            ? 'sessions.search.ai.changeLink'
+                                            : 'sessions.search.ai.setUpLink')}
+                                    </a>
+                                </>
+                            ) : null}
                         </p>
                     </div>
                 ) : null}
@@ -6055,22 +6083,16 @@ export function SessionList(props: {
                         {aiSearchActive
                             ? aiSearchHasSubmittedCurrent
                                 ? t('sessions.search.ai.noResults')
-                                : (
-                                    <div className="mx-auto max-w-xs space-y-2 rounded-lg border border-[var(--app-border)] bg-[var(--app-subtle-bg)] px-3 py-3 text-left">
-                                        <div className="text-xs font-semibold text-[var(--app-fg)]">
-                                            {t('sessions.search.ai.hintTitle')}
-                                        </div>
-                                        <p className="text-xs leading-relaxed text-[var(--app-hint)]">
+                                // Only invite a search that can run; otherwise the line
+                                // above says what is missing.
+                                : aiSearchRanker && !aiSearchTooLong ? (
+                                    <div data-testid="ai-search-ready" className="mx-auto max-w-xs space-y-1">
+                                        <p>{t('sessions.search.ai.hint')}</p>
+                                        <p className="text-xs leading-relaxed">
                                             {t('sessions.search.ai.hintBody')}
                                         </p>
-                                        <a
-                                            href="/settings/general#ai-search"
-                                            className="inline-block text-xs font-medium text-[var(--app-link)] underline underline-offset-2"
-                                        >
-                                            {t('sessions.search.ai.configureLink')}
-                                        </a>
                                     </div>
-                                )
+                                ) : null
                             : contentSearchActive
                                 ? contentSearchReady
                                     ? contentSearchResponse?.hasPotentiallyIncompleteResults

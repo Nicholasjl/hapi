@@ -30,7 +30,7 @@ const newest = makeSession('newest', 'Newest work', '/work/alpha', now)
 const middle = makeSession('middle', 'Middle work', '/work/beta', now - 1_000)
 const oldest = makeSession('oldest', 'Oldest work', '/work/beta', now - 2_000)
 
-function setup(sessions: SessionSummary[], usesTitleProvider = false, machineLabelsById?: Record<string, string>) {
+function setup(sessions: SessionSummary[], usesTitleProvider = false, machineLabelsById?: Record<string, string>, isHubOwner = true) {
     const aiSearchSessions = vi.fn(async () => ({
         query: 'race', agent: 'provider', model: 'small', machineId: 'hub', keywords: [],
         candidateCount: 3, contentMatchCount: 0,
@@ -47,6 +47,7 @@ function setup(sessions: SessionSummary[], usesTitleProvider = false, machineLab
                 <SessionList
                     sessions={shown}
                     machineLabelsById={machineLabelsById}
+                    isHubOwner={isHubOwner}
                     selectedSessionId={null}
                     onSelect={vi.fn()}
                     onNewSession={vi.fn()}
@@ -209,6 +210,39 @@ describe('SessionList AI search', () => {
         expect(screen.queryByTestId('ai-search-results')).not.toBeInTheDocument()
     })
 
+    it('invites a search, not setup, once a ranker is ready', async () => {
+        setup([newest])
+        enterAiQuery()
+        await waitFor(() => expect(screen.getByTestId('ai-search-ready')).toHaveTextContent('Press Enter to search with AI'))
+        expect(screen.getByRole('link', { name: 'Change model' })).toBeInTheDocument()
+        expect(screen.queryByRole('link', { name: 'Open settings' })).not.toBeInTheDocument()
+    })
+
+    it('asks for a shorter query instead of submitting one the hub rejects', async () => {
+        const { aiSearchSessions } = setup([newest])
+        enterAiQuery()
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('small'))
+        const input = screen.getByRole('searchbox')
+        fireEvent.change(input, { target: { value: 'x'.repeat(501) } })
+
+        expect(screen.getByRole('alert')).toHaveTextContent('501 characters')
+        expect(screen.getByTestId('session-list-ai-search-submit')).toBeDisabled()
+        fireEvent.keyDown(input, { key: 'Enter' })
+        expect(aiSearchSessions).not.toHaveBeenCalled()
+
+        fireEvent.change(input, { target: { value: ` ${'x'.repeat(500)} ` } })
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+        fireEvent.keyDown(input, { key: 'Enter' })
+        expect(aiSearchSessions).toHaveBeenCalledTimes(1)
+    })
+
+    it('names the recipient without a settings link for someone who is not the hub owner', async () => {
+        setup([newest], false, undefined, false)
+        enterAiQuery()
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('small'))
+        expect(screen.queryByRole('link', { name: 'Change model' })).not.toBeInTheDocument()
+    })
+
     it('says the provider settings are incomplete', async () => {
         const { getAiSearchAgents } = setup([newest])
         getAiSearchAgents.mockResolvedValue({
@@ -217,6 +251,8 @@ describe('SessionList AI search', () => {
         })
         enterAiQuery()
         await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('nothing will be sent'))
+        expect(screen.getByRole('link', { name: 'Open settings' })).toHaveAttribute('href', '/settings/general#ai-search')
+        expect(screen.queryByTestId('ai-search-ready')).not.toBeInTheDocument()
     })
 
     it('does not submit until the recipient is known', async () => {

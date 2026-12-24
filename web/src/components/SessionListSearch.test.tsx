@@ -173,15 +173,24 @@ describe('SessionListSearch content-scope FUE', () => {
     it('shows the AI session search FUE callout when entering ai mode for the first time', () => {
         window.localStorage.setItem('hapi.fue.v1.session-list-search-scope', '1')
         const onSearchModeChange = vi.fn()
-        renderSearch({ searchMode: 'content', onSearchModeChange })
+        renderSearch({ searchMode: 'content', onSearchModeChange, canConfigureAiSearch: true })
 
         fireEvent.click(screen.getByTestId('session-list-search-scope'))
 
         expect(onSearchModeChange).toHaveBeenCalledWith('ai')
         expect(screen.getByRole('dialog', { name: 'New: AI session search' })).toBeInTheDocument()
-        expect(screen.getByRole('link', { name: 'Choose agent & model' })).toHaveAttribute('href', '/settings/general#ai-search')
+        expect(screen.getByRole('link', { name: 'Change model' })).toHaveAttribute('href', '/settings/general#ai-search')
         fireEvent.click(screen.getByRole('button', { name: 'Got it' }))
         expect(window.localStorage.getItem('hapi.fue.v1.session-list-ai-search')).toBe('1')
+    })
+
+    it('offers no model settings in the AI callout to someone who cannot change them', () => {
+        window.localStorage.setItem('hapi.fue.v1.session-list-search-scope', '1')
+        renderSearch({ searchMode: 'content' })
+        fireEvent.click(screen.getByTestId('session-list-search-scope'))
+
+        expect(screen.getByRole('dialog', { name: 'New: AI session search' })).toBeInTheDocument()
+        expect(screen.queryByRole('link')).not.toBeInTheDocument()
     })
 
     it('does not collapse the search bar when focus moves into the portaled callout', () => {

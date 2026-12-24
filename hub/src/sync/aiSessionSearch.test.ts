@@ -46,6 +46,19 @@ function makeSession(id: string, name: string, updatedAt: number): Session {
     } as unknown as Session
 }
 
+function singleHitEngine(runAiSearchPrompt: AiSearchEngineLike['runAiSearchPrompt']): AiSearchEngineLike {
+    return {
+        getMachinesByNamespace: () => [makeMachine('m1')],
+        getSessionsByNamespace: () => [makeSession('s-1', 'Timeout work', 1)],
+        searchSessionContent: () => [{
+            sessionId: 's-1', messageId: 'm-1', role: 'assistant', seq: 1, createdAt: 1,
+            snippet: 'timeout elsewhere', truncated: false
+        }],
+        getAgentAvailability: async () => ({ agents: [{ agent: 'claude', available: true }] }),
+        runAiSearchPrompt
+    }
+}
+
 describe('hub aiSessionSearch', () => {
     it('reads dedicated HAPI_AI_SEARCH_PROVIDER_* config and falls back to HAPI_TITLE_PROVIDER_*', () => {
         expect(readAiSearchProviderConfig({
@@ -539,6 +552,15 @@ describe('hub aiSessionSearch', () => {
         expect(outcome.results[0]?.session.id).toBe('s-old')
         expect(outcome.results[0]?.reason).toBe('Fixed the timeout race')
         expect(outcome.results[0]?.match?.messageId).toBe('m-99')
+    })
+
+    it('links no message when the ranker cites none', async () => {
+        const outcome = await runAiSessionSearch(singleHitEngine(async () => ({
+            ok: true, text: '{"results":[{"sessionId":"s-1","reason":"title"}]}'
+        })), { namespace: 'default', query: 'timeout', providerConfig: null })
+
+        expect(outcome.results[0]?.session.id).toBe('s-1')
+        expect(outcome.results[0]?.match).toBeNull()
     })
 
     it('throws 503 unavailable when neither provider nor zero-tool CLI is available', async () => {
