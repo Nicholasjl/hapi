@@ -29,8 +29,8 @@ jobs:
               id: merge
               env:
                   GH_TOKEN: ${{ github.token }}
-                  # Personal main = upstream main + only these PRs (Hermes, AI session search).
-                  PERSONAL_PRS: '2817, 3070'
+                  # Personal main = upstream main + only these PRs (Hermes, AI session search, file links, media cache).
+                  PERSONAL_PRS: '2444, 2817, 3059, 3070'
               run: |
                   set -euo pipefail
                   git config user.name "github-actions[bot]"
