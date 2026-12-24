@@ -221,7 +221,8 @@ function authFailedMessage(apiUrl: string, detail: string): string {
 export async function exchangeJwt(
     apiUrl: string,
     accessToken: string,
-    http: AxiosInstance
+    http: AxiosInstance,
+    signal?: AbortSignal
 ): Promise<string> {
     try {
         const response = await http.post(
@@ -230,6 +231,7 @@ export async function exchangeJwt(
             {
                 headers: buildHubRequestHeaders({ 'Content-Type': 'application/json' }),
                 timeout: 10_000,
+                ...(signal ? { signal } : {}),
                 validateStatus: () => true
             }
         )
