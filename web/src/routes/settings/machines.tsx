@@ -8,6 +8,7 @@ import { useTranslation } from '@/lib/use-translation'
 import { useMachines } from '@/hooks/queries/useMachines'
 import { getMachineTitle } from '@/hooks/useMachineLabels'
 import { queryKeys } from '@/lib/query-keys'
+import { HubClusterSection } from '@/components/settings/HubClusterSection'
 import { SettingsPageContent, SettingsSection } from '@/components/settings/SettingsPrimitives'
 
 function MachineRow(props: { api: ApiClient | null; machine: Machine }) {
@@ -116,8 +117,9 @@ export default function SettingsMachinesPage() {
     const { machines } = useMachines(api, true)
 
     return (
-        <SettingsPageContent description={t('settings.machines.description')}>
-            <SettingsSection title={t('settings.machines.section')}>
+        <SettingsPageContent>
+            <HubClusterSection />
+            <SettingsSection title={t('settings.machines.section')} description={t('settings.machines.description')}>
                 {machines.length === 0 ? (
                     <div className="px-3 py-3 text-sm text-[var(--app-hint)]">{t('settings.machines.empty')}</div>
                 ) : (

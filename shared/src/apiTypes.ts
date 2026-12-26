@@ -1617,6 +1617,29 @@ export type SqliteStorageUsageResponse = {
     totalBytes: number
 }
 
+/**
+ * `synced`: holds every confirmed write. `copying`: receives the whole database.
+ * `catching-up`: connected but behind. `offline`: not heard from recently.
+ */
+export type HubStandbyState = 'synced' | 'catching-up' | 'copying' | 'offline'
+
+export type HubClusterNode = {
+    id: string
+    name: string
+} & (
+    | { role: 'primary' }
+    | { role: 'standby'; state: HubStandbyState; lastSeenAt: number | null }
+)
+
+/** `cluster` is null when the hub runs alone. */
+export type HubClusterResponse = {
+    cluster: {
+        /** Whether a synced standby takes over by itself when the primary fails. */
+        autoFailover: boolean
+        nodes: HubClusterNode[]
+    } | null
+}
+
 export type UsageSummaryBucket = {
     key: string
     inputTokens: number

@@ -1,3 +1,4 @@
+import type { HubClusterResponse } from '@hapi/protocol/apiTypes'
 import { Hono } from 'hono'
 import { compress } from 'hono/compress'
 import { cors } from 'hono/cors'
@@ -31,6 +32,7 @@ import { createMessagesRoutes } from './routes/messages'
 import { createPermissionsRoutes } from './routes/permissions'
 import { createMachinesRoutes } from './routes/machines'
 import { createStorageRoutes } from './routes/storage'
+import { createHubClusterRoutes } from './routes/hubCluster'
 import { createUsageRoutes } from './routes/usage'
 import { createActivityRoutes } from './routes/activity'
 import { createGitRoutes } from './routes/git'
@@ -389,6 +391,7 @@ export function createWebApp(options: {
     hubId?: string
     confirmWrites?: () => Promise<void>
     clusterTerm?: number
+    describeCluster?: () => HubClusterResponse['cluster']
 }): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
 
@@ -519,6 +522,7 @@ export function createWebApp(options: {
     app.route('/api', createPermissionsRoutes(options.getSyncEngine))
     app.route('/api', createMachinesRoutes(options.getSyncEngine, { dataDir: configuration.dataDir }))
     app.route('/api', createStorageRoutes(configuration.dbPath))
+    app.route('/api', createHubClusterRoutes(options.describeCluster))
     app.route('/api', createHubSettingsRoutes(configuration.dataDir, options.getSyncEngine))
     app.route('/api', createUsageRoutes(options.store, options.getSyncEngine))
     app.route('/api', createActivityRoutes(options.store))
@@ -711,6 +715,7 @@ export async function startWebServer(options: {
     hubId?: string
     confirmWrites?: () => Promise<void>
     clusterTerm?: number
+    describeCluster?: () => HubClusterResponse['cluster']
 }): Promise<BunServer<WebSocketData>> {
     const isCompiled = isBunCompiled()
     const embeddedAssetMap = isCompiled ? await loadEmbeddedAssetMap() : null
@@ -727,7 +732,8 @@ export async function startWebServer(options: {
         officialWebUrl: options.officialWebUrl,
         hubId: options.hubId,
         confirmWrites: options.confirmWrites,
-        clusterTerm: options.clusterTerm
+        clusterTerm: options.clusterTerm,
+        describeCluster: options.describeCluster
     })
 
     const configuration = getConfiguration()

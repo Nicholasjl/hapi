@@ -23,7 +23,7 @@ export class DatabaseSnapshotSource {
     constructor(private readonly db: Database, private readonly path: string) {
     }
 
-    stream(): { size: number; body: ReadableStream<Uint8Array> } {
+    stream(onChunk: () => void): { size: number; body: ReadableStream<Uint8Array> } {
         const descriptor = this.descriptor ??= openSync(this.path, 'r')
 
         // Nothing may write between the checkpoint and the reader's first query.
@@ -48,6 +48,7 @@ export class DatabaseSnapshotSource {
                     const { bytesRead } = await readAt(descriptor, buffer, 0, buffer.length, offset)
                     if (bytesRead === 0) throw new Error('Database file ended early')
                     offset += bytesRead
+                    onChunk()
                     controller.enqueue(buffer.subarray(0, bytesRead))
                     if (offset < size) return
                     release()

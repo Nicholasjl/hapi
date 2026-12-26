@@ -2,6 +2,7 @@ import { open, rm } from 'node:fs/promises'
 import type { HaTlsMaterial } from './config'
 import {
     FILES_PATH,
+    NODE_ID_HEADER,
     PULL_PATH,
     SNAPSHOT_PATH,
     type PullRejection,
@@ -20,6 +21,7 @@ export class PeerClient {
 
     constructor(
         private readonly urls: string[],
+        private readonly nodeId: string,
         private readonly secret: string,
         private readonly tls?: HaTlsMaterial
     ) {
@@ -83,7 +85,11 @@ export class PeerClient {
             try {
                 const response = await fetch(new URL(path, this.urls[index]), {
                     ...init,
-                    headers: { ...init.headers as Record<string, string>, authorization: `Bearer ${this.secret}` },
+                    headers: {
+                        ...init.headers as Record<string, string>,
+                        authorization: `Bearer ${this.secret}`,
+                        [NODE_ID_HEADER]: this.nodeId
+                    },
                     ...(this.tls ? { tls: this.tls } : {})
                 })
                 if (!response.ok) throw new Error(`${path} returned ${response.status}`)

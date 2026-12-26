@@ -1,3 +1,4 @@
+import type { HubClusterNode, HubClusterResponse } from '@hapi/protocol/apiTypes'
 import type { Server } from 'bun'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -11,6 +12,7 @@ import { PeerClient } from './peerClient'
 import { PrimaryReplication } from './primaryReplication'
 import {
     FILES_PATH,
+    NODE_ID_HEADER,
     PULL_PATH,
     pullRequestSchema,
     SNAPSHOT_PATH,
@@ -125,6 +127,22 @@ export class HaNode {
 
     waitUntilPrimary(): Promise<void> {
         return this.becamePrimary.promise
+    }
+
+    /** The cluster as users see it. Only the primary serves users, so only it can answer. */
+    describeCluster(): NonNullable<HubClusterResponse['cluster']> {
+        const { nodeId, nodeNames, peers, autoFailover } = this.config
+        const { replication } = this.primary!
+        const standbys = Object.keys(peers).map((id): HubClusterNode => ({
+            id,
+            name: nodeNames[id] ?? id,
+            role: 'standby',
+            ...replication.standbyStatus(id)
+        }))
+        return {
+            autoFailover,
+            nodes: [{ id: nodeId, name: nodeNames[nodeId] ?? nodeId, role: 'primary' }, ...standbys]
+        }
     }
 
     /** Resolves once everything written so far survives the loss of this node. */
@@ -314,7 +332,7 @@ export class HaNode {
                 continue
             }
             try {
-                await this.follow(new PeerClient(urls, this.config.secret, this.tls), primaryNodeId!)
+                await this.follow(new PeerClient(urls, this.config.nodeId, this.config.secret, this.tls), primaryNodeId!)
             } catch (error) {
                 if (this.stopping.signal.aborted) return
                 // Retried every second: an unreachable primary is reported once.
@@ -405,7 +423,10 @@ export class HaNode {
             return Response.json(await role.replication.pull(parsed.data))
         }
         if (url.pathname === SNAPSHOT_PATH) {
-            const { size, body } = this.snapshotSource.stream()
+            const standbyId = request.headers.get(NODE_ID_HEADER)
+            const { size, body } = this.snapshotSource.stream(() => {
+                if (standbyId) role.replication.recordContact(standbyId, true)
+            })
             return new Response(body, { headers: { 'x-snapshot-size': String(size) } })
         }
         if (url.pathname === FILES_PATH) {

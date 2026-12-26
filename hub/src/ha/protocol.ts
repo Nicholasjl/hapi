@@ -5,6 +5,8 @@ export const PULL_PATH = '/ha/pull'
 export const SNAPSHOT_PATH = '/ha/snapshot'
 export const FILES_PATH = '/ha/files'
 export const STATUS_PATH = '/ha/status'
+/** Names the requesting node on requests without a body. */
+export const NODE_ID_HEADER = 'x-ha-node'
 
 export const pullRequestSchema = z.object({
     nodeId: z.string(),

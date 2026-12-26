@@ -371,7 +371,8 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         officialWebUrl,
         hubId,
         confirmWrites,
-        clusterTerm: haNode?.term
+        clusterTerm: haNode?.term,
+        describeCluster: haNode ? () => haNode.describeCluster() : undefined
     })
 
     // Start the bot if configured

@@ -1,3 +1,4 @@
+import type { HubStandbyState } from '@hapi/protocol/apiTypes'
 import type { Coordinator, HeldLease } from './coordinator'
 import type { PullRejection, PullRequest, PullResponse } from './protocol'
 import type { ReplicationLog } from './replicationLog'
@@ -7,6 +8,8 @@ const PULL_LIMITS = { entries: 2_000, bytes: 8 * 1024 * 1024 }
 const HEAD_POLL_INTERVAL_MS = 50
 /** A standby this close to the end of the log may join the in-sync set. */
 const JOIN_LAG_ENTRIES = 500
+/** A connected standby is heard from at least every few seconds. */
+const OFFLINE_AFTER_MS = 15_000
 
 /** A write is on this node only, and it is not known whether it will survive a failover. */
 export class WriteUnconfirmedError extends Error {
@@ -33,6 +36,7 @@ type Follower = {
  */
 export class PrimaryReplication {
     private readonly followers = new Map<string, Follower>()
+    private readonly contacts = new Map<string, { at: number; copying: boolean }>()
     private readonly waiting = new Set<() => void>()
     private readonly headPoll: ReturnType<typeof setInterval>
     private lastSeenHead = 0
@@ -87,11 +91,28 @@ export class PrimaryReplication {
         if (request.logId !== log.logId || !log.contains(request)) return { error: 'diverged' }
 
         this.followers.set(request.nodeId, { received: request.index, applied: request.applied })
+        this.recordContact(request.nodeId, false)
         this.wake()
         this.addCaughtUpStandby(request.nodeId, request.applied)
 
         await this.waitUntil(() => log.head().index > request.index || this.stopped, request.waitMs)
         return { entries: log.read(request.index, PULL_LIMITS), boundary: log.head().index }
+    }
+
+    recordContact(nodeId: string, copying: boolean): void {
+        this.contacts.set(nodeId, { at: Date.now(), copying })
+    }
+
+    standbyStatus(nodeId: string): { state: HubStandbyState; lastSeenAt: number | null } {
+        const contact = this.contacts.get(nodeId)
+        if (!contact) return { state: 'offline', lastSeenAt: null }
+        return { state: this.standbyState(nodeId, contact), lastSeenAt: contact.at }
+    }
+
+    private standbyState(nodeId: string, contact: { at: number; copying: boolean }): HubStandbyState {
+        if (Date.now() - contact.at > OFFLINE_AFTER_MS) return 'offline'
+        if (contact.copying) return 'copying'
+        return this.inSync.includes(nodeId) ? 'synced' : 'catching-up'
     }
 
     /** After fencing: wait until `nodeId` holds the complete log. */

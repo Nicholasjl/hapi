@@ -11,6 +11,8 @@ const tlsSchema = z.object({
 const haConfigSchema = z.object({
     clusterId: z.string().regex(/^[\w-]+$/),
     nodeId: z.string().regex(/^[\w-]+$/),
+    /** Names shown to users, by node id. */
+    nodeNames: z.record(z.string(), z.string().min(1)).default({}),
     /** Shared by every node. Authenticates replication requests. */
     secret: z.string().min(32),
     /** Replication endpoint of this node. */

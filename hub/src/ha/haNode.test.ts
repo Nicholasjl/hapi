@@ -41,6 +41,7 @@ function start(nodeId: string, peers: HaConfig['peers'] = {}, overrides: Partial
         config: {
             clusterId: 'test',
             nodeId,
+            nodeNames: { a: 'Deck' },
             secret: SECRET,
             listenHost: '127.0.0.1',
             listenPort: 0,
@@ -106,6 +107,38 @@ function coordinator(): Coordinator {
 }
 
 describe('HaNode', () => {
+    it('reports the primary and the state of each standby', async () => {
+        const now = Date.now
+        const a = start('a', { b: ['http://127.0.0.1:1'] })
+        await a.node.waitUntilPrimary()
+        const primary = { id: 'a', name: 'Deck', role: 'primary' }
+        expect(a.node.describeCluster()).toEqual({
+            autoFailover: true,
+            nodes: [primary, { id: 'b', name: 'b', role: 'standby', state: 'offline', lastSeenAt: null }] as never
+        })
+
+        const snapshot = await fetch(`${addressOf(a)[0]}/ha/snapshot`, {
+            headers: { authorization: `Bearer ${SECRET}`, 'x-ha-node': 'b' }
+        })
+        await snapshot.arrayBuffer()
+        expect(a.node.describeCluster().nodes[1]).toMatchObject({ state: 'copying' })
+
+        const b = start('b', { a: addressOf(a) })
+        await untilInSync('b')
+        await until(() => {
+            const standby = a.node.describeCluster().nodes[1]!
+            return standby.role === 'standby' && standby.state === 'synced'
+        })
+
+        await stop(b)
+        try {
+            Date.now = () => now() + 20_000
+            expect(a.node.describeCluster().nodes[1]).toMatchObject({ state: 'offline', lastSeenAt: expect.any(Number) })
+        } finally {
+            Date.now = now
+        }
+    })
+
     it('only lets the configured node start a new cluster', async () => {
         const b = start('b')
         await Bun.sleep(1_300)
