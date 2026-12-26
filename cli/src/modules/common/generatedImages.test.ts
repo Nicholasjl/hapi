@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { execFile, spawn } from 'node:child_process'
@@ -5,7 +6,7 @@ import { once } from 'node:events'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { chmod, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { configuration } from '@/configuration'
 import {
@@ -23,17 +24,15 @@ import {
     MAX_GENERATED_IMAGE_BASE64_CHARS,
     MAX_GENERATED_IMAGE_BYTES,
     readBoundedRegularFile,
-    recordPublishedGeneratedImageRef,
     registerGeneratedImage,
     registerGeneratedImageFromAcpBlock,
     registerGeneratedImageFromPath,
     resetGeneratedImageMemoryCacheForTesting,
     resetGeneratedMediaSessionForTesting,
     resolveGeneratedImage,
-    resolvePublishedGeneratedImage,
     safeAcpFileName,
     setGeneratedMediaSession,
-    waitForGeneratedImagePersistence
+    ensureGeneratedImagePersisted
 } from './generatedImages'
 
 const execFileAsync = promisify(execFile)
@@ -752,12 +751,13 @@ describe('generatedImages', () => {
                 mimeType: 'image/png',
                 bytes,
             })
-            expect(await waitForGeneratedImagePersistence('persisted-ok')).toBe(true)
+            expect(await ensureGeneratedImagePersisted('persisted-ok')).toBe(true)
 
-            // Publish ref resolves back to the immutable snapshot after memory reset.
-            expect(await recordPublishedGeneratedImageRef('legacy-ok', 'persisted-ok')).toBe(true)
+            // A write that never reached disk is retried from memory.
+            await rm(join(tempRoot, 'generated-media'), { recursive: true })
+            expect(await ensureGeneratedImagePersisted('persisted-ok')).toBe(true)
             resetGeneratedImageMemoryCacheForTesting()
-            expect((await resolvePublishedGeneratedImage('legacy-ok'))?.id).toBe('persisted-ok')
+            expect((await resolveGeneratedImage('persisted-ok'))?.content).toEqual(bytes)
 
             // Queue-full skip must report persisted === false.
             const large = Buffer.alloc(16 * 1024 * 1024)
@@ -766,7 +766,7 @@ describe('generatedImages', () => {
                 registerGeneratedImage({ id: `fill-${i}`, path: `fill-${i}.png`, mimeType: 'image/png', bytes: large })
             }
             registerGeneratedImage({ id: 'skipped-by-queue', path: 'skipped.png', mimeType: 'image/png', bytes: large })
-            expect(await waitForGeneratedImagePersistence('skipped-by-queue')).toBe(false)
+            expect(await ensureGeneratedImagePersisted('skipped-by-queue')).toBe(false)
             await flushGeneratedImageDiskWritesForTesting()
 
             // Disk write failure (cache path blocked by a regular file) must report persisted === false.
@@ -780,13 +780,59 @@ describe('generatedImages', () => {
                 mimeType: 'image/png',
                 bytes,
             })
-            expect(await waitForGeneratedImagePersistence('write-fail')).toBe(false)
+            expect(await ensureGeneratedImagePersisted('write-fail')).toBe(false)
         } finally {
             clearGeneratedImages()
             await flushGeneratedImageDiskWritesForTesting()
             if (prevOverride === undefined) delete process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
             else process.env.HAPI_GENERATED_MEDIA_CACHE_DIR = prevOverride
             await rm(tempRoot, { recursive: true, force: true })
+        }
+    })
+
+    it.skipIf(process.platform === 'win32')('writes no snapshot when the ignore file is a symlink', async () => {
+        const prevOverride = process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
+        const root = await mkdtemp(join(tmpdir(), 'hapi-genimg-ignore-link-'))
+        const cache = join(root, 'generated-media')
+        try {
+            process.env.HAPI_GENERATED_MEDIA_CACHE_DIR = root
+            await mkdir(cache)
+            await writeFile(join(root, 'shared-ignore'), '*.log\n')
+            await symlink(join(root, 'shared-ignore'), join(cache, '.gitignore'))
+            registerGeneratedImage({ id: 'linked', path: 'shot.png', mimeType: 'image/png', bytes: Buffer.from('bytes') })
+            expect(await ensureGeneratedImagePersisted('linked')).toBe(false)
+            expect((await readdir(cache)).filter((name) => name.endsWith('.bin'))).toEqual([])
+            expect(await readFile(join(root, 'shared-ignore'), 'utf8')).toBe('*.log\n')
+        } finally {
+            clearGeneratedImages()
+            await flushGeneratedImageDiskWritesForTesting()
+            if (prevOverride === undefined) delete process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
+            else process.env.HAPI_GENERATED_MEDIA_CACHE_DIR = prevOverride
+            await rm(root, { recursive: true, force: true })
+        }
+    })
+
+    it('keeps a cache inside a Git worktree out of git status', async () => {
+        const prevOverride = process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
+        const repo = await mkdtemp(join(tmpdir(), 'hapi-genimg-git-'))
+        try {
+            process.env.HAPI_GENERATED_MEDIA_CACHE_DIR = join(repo, 'cache')
+            execFileSync('git', ['init', '-q'], { cwd: repo })
+            // An existing ignore file must not leave snapshots visible.
+            await mkdir(join(repo, 'cache', 'generated-media'), { recursive: true })
+            await writeFile(join(repo, 'cache', 'generated-media', '.gitignore'), '*.log\n!*.bin')
+            registerGeneratedImage({ id: 'in-repo', path: 'shot.png', mimeType: 'image/png', bytes: Buffer.from('bytes') })
+            await flushGeneratedImageDiskWritesForTesting()
+            await writeFile(join(repo, 'cache', 'sibling.txt'), 'visible')
+            expect(await readdir(join(repo, 'cache', 'generated-media'))).toHaveLength(4)
+            expect(execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: repo, encoding: 'utf8' }))
+                .toBe('?? cache/sibling.txt\n')
+        } finally {
+            clearGeneratedImages()
+            await flushGeneratedImageDiskWritesForTesting()
+            if (prevOverride === undefined) delete process.env.HAPI_GENERATED_MEDIA_CACHE_DIR
+            else process.env.HAPI_GENERATED_MEDIA_CACHE_DIR = prevOverride
+            await rm(repo, { recursive: true, force: true })
         }
     })
 })

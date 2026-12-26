@@ -5,10 +5,9 @@ import type { ApiSessionClient } from '@/api/apiSession';
 import type { Metadata } from '@/api/types';
 import { normalizeSessionDisplayTitle } from '@/agent/sessionDisplayRename';
 import {
-    recordPublishedGeneratedImageRef,
+    ensureGeneratedImagePersisted,
     registerGeneratedImageFromPath,
-    resolvePublishedGeneratedImage,
-    waitForGeneratedImagePersistence,
+    resolveGeneratedImage,
 } from '@/modules/common/generatedImages';
 import { AppServerEventConverter } from '../utils/appServerEventConverter';
 import { record, string } from './gateway';
@@ -61,6 +60,9 @@ export class SharedCodexProjection {
     private readonly roundDuration = new CodexRoundDuration();
     private readonly generation = new CodexGenerationLedger();
     private readonly emitted = new Set<string>();
+    // Images sent before their snapshot reached disk (item key -> image ID).
+    // A later refresh retries persistence and then sends the legacy migration.
+    private readonly unpersistedImages = new Map<string, string>();
     private readonly turns = new Map<string, string>();
     private readonly firstUserByTurn = new Map<string, string>();
     private readonly historyPoints = new Set<string>();
@@ -166,26 +168,39 @@ export class SharedCodexProjection {
             key: string;
             fileName?: string | null;
             source?: Record<string, unknown>;
+            fromHistory: boolean;
         },
         send: (body: Record<string, unknown>, key: string, options?: { legacyGeneratedImageId?: string }) => void,
     ): Promise<void> {
-        if (this.emitted.has(args.key)) return;
+        const unpersistedId = this.unpersistedImages.get(args.key);
+        if (this.emitted.has(args.key) && !unpersistedId) return;
+        const sessionId = this.session.sessionId;
         const legacyId = createHash('sha256').update(`${this.threadId}:${args.key}`).digest('hex');
-        const existing = await resolvePublishedGeneratedImage(legacyId, this.session.sessionId);
-        const image = existing ?? await registerGeneratedImageFromPath({
-            path: args.path,
-            id: legacyId,
-            fileName: args.fileName,
-            sessionId: this.session.sessionId,
-            contentAddressed: true,
-        });
+        const storedId = await this.session.getStoredGeneratedImageId(`codex:${this.threadId}:${args.key}`);
+        // The hub never rebinds a published content-addressed ID, so changed
+        // source bytes could only waste cache space other images still need.
+        const publishedId = storedId && storedId !== legacyId ? storedId : unpersistedId;
+        // Replay walks oldest first, and its sources are still readable. Another
+        // snapshot may be the last copy of its image, so do not evict it.
+        const keepExisting = storedId ? storedId !== legacyId : storedId === undefined && args.fromHistory;
+        const image = (publishedId ? await resolveGeneratedImage(publishedId, sessionId) : null)
+            ?? await registerGeneratedImageFromPath({
+                path: args.path,
+                id: legacyId,
+                fileName: args.fileName,
+                sessionId,
+                contentAddressed: true,
+                expectedId: publishedId,
+                keepExisting,
+            });
         if (!image) return;
         const shouldMigrate = image.id !== legacyId;
-        const persisted = shouldMigrate
-            ? await waitForGeneratedImagePersistence(image.id, this.session.sessionId)
-            : false;
-        if (!existing && shouldMigrate && persisted) {
-            await recordPublishedGeneratedImageRef(legacyId, image.id, this.session.sessionId);
+        const persisted = shouldMigrate && await ensureGeneratedImagePersisted(image.id, sessionId, keepExisting);
+        if (shouldMigrate && !persisted) {
+            this.unpersistedImages.set(args.key, image.id);
+            if (this.emitted.has(args.key)) return;
+        } else if (this.unpersistedImages.delete(args.key)) {
+            this.emitted.delete(args.key);
         }
         send(
             {
@@ -399,7 +414,7 @@ export class SharedCodexProjection {
                 send({ type: 'tool-call-result', callId, output: { plan: event.plan, source: 'codex', status: 'updated' } }, `${key}:result`);
             } else if (event.type === 'generated_image' && typeof event.saved_path === 'string') {
                 await this.projectPathImage(
-                    { path: event.saved_path, key, fileName: string(event.file_name) },
+                    { path: event.saved_path, key, fileName: string(event.file_name), fromHistory },
                     send,
                 );
             } else if (event.type === 'viewed_image' && typeof event.path === 'string') {
@@ -407,6 +422,7 @@ export class SharedCodexProjection {
                     {
                         path: event.path,
                         key,
+                        fromHistory,
                         source: { ingress: 'tool_result', flavor: 'codex', toolName: 'view_image', ...(callId ? { toolCallId: callId } : {}) },
                     },
                     send,

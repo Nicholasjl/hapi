@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, mock } from 'bun:test'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from '@hapi/protocol'
 import { Store, type StoredSession } from '../../../store'
@@ -1420,12 +1421,12 @@ describe('updates sent without an acknowledgement', () => {
 })
 
 describe('legacy Codex generated-image reconciliation', () => {
-    function makeGeneratedImageMessage(imageId: string, opts?: { child?: boolean }) {
+    function makeGeneratedImageMessage(imageId: string, opts?: { child?: boolean; mimeType?: string }) {
         const imageBody = {
             type: 'generated-image',
             imageId,
             fileName: 'shot.png',
-            mimeType: 'image/png',
+            mimeType: opts?.mimeType ?? 'image/png',
             id: 'codex:thread-1:turn-1:view-1:viewed_image',
         }
         return {
@@ -1463,15 +1464,16 @@ describe('legacy Codex generated-image reconciliation', () => {
                 onAgentProgress,
             })
 
-            const legacyId = 'a'.repeat(64)
             const contentId1 = 'b'.repeat(64)
             const contentId2 = 'c'.repeat(64)
             const rootLocalId = 'codex:thread-1:turn-1:view-1:viewed_image'
             const childLocalId = 'codex:child-1:turn-1:view-1:viewed_image'
+            const legacyId = createHash('sha256').update('thread-1:turn-1:view-1:viewed_image').digest('hex')
+            const childLegacyId = createHash('sha256').update('child-1:turn-1:view-1:viewed_image').digest('hex')
 
             // Pre-PR rows stored with legacy memory-only IDs.
             socket.trigger('message', { sid: session.id, localId: rootLocalId, message: makeGeneratedImageMessage(legacyId) })
-            socket.trigger('message', { sid: session.id, localId: childLocalId, message: makeGeneratedImageMessage(legacyId, { child: true }) })
+            socket.trigger('message', { sid: session.id, localId: childLocalId, message: makeGeneratedImageMessage(childLegacyId, { child: true }) })
             const beforeRows = store.messages.getAllMessages(session.id)
             expect(beforeRows).toHaveLength(2)
             const rootBefore = beforeRows[0]!
@@ -1487,13 +1489,13 @@ describe('legacy Codex generated-image reconciliation', () => {
                 sid: session.id,
                 localId: rootLocalId,
                 legacyGeneratedImageId: legacyId,
-                message: makeGeneratedImageMessage(contentId1),
+                message: makeGeneratedImageMessage(contentId1, { mimeType: 'image/webp' }),
             })
             socket.trigger('message', {
                 sid: session.id,
                 localId: childLocalId,
-                legacyGeneratedImageId: legacyId,
-                message: makeGeneratedImageMessage(contentId1, { child: true }),
+                legacyGeneratedImageId: childLegacyId,
+                message: makeGeneratedImageMessage(contentId1, { child: true, mimeType: 'image/webp' }),
             })
 
             const afterReconcile = store.messages.getAllMessages(session.id)
@@ -1504,11 +1506,23 @@ describe('legacy Codex generated-image reconciliation', () => {
             expect(afterReconcile[1]!.id).toBe(childBefore.id)
             expect(afterReconcile[1]!.seq).toBe(childBefore.seq)
             expect((afterReconcile[1]!.content as { content: { data: { message: { imageId: string } } } }).content.data.message.imageId).toBe(contentId1)
+            expect((afterReconcile[0]!.content as { content: { data: { mimeType: string } } }).content.data.mimeType).toBe('image/webp')
+            expect((afterReconcile[1]!.content as { content: { data: { message: { mimeType: string } } } }).content.data.message.mimeType).toBe('image/webp')
             expect(store.messages.getMessageEpoch(session.id)).toBeGreaterThan(epochBefore)
             expect(store.sessions.getSession(session.id)?.contentRevision).toBe(contentRevisionBefore)
             expect(onAgentProgress.mock.calls.length).toBe(progressCallsBefore)
-            expect(events.filter((event) => event.type === 'message-received')).toHaveLength(2)
-            expect(socket.roomEvents.filter((event) => event.event === 'update')).toHaveLength(2)
+            // The epoch bump refreshes clients; a live event would insert the old row into any open range.
+            expect(events).toHaveLength(0)
+            expect(socket.roomEvents).toHaveLength(0)
+
+            const lookup = (localId: string) => {
+                const ack = mock((_response: unknown) => {})
+                socket.trigger('generated-image-id', { sid: session.id, localId }, ack)
+                return ack.mock.calls[0]?.[0]
+            }
+            expect(lookup(rootLocalId)).toEqual({ ok: true, imageId: contentId1 })
+            expect(lookup(childLocalId)).toEqual({ ok: true, imageId: contentId1 })
+            expect(lookup('missing')).toEqual({ ok: true, imageId: null })
 
             // Subsequent replay after cache eviction + source modification must NOT rebind contentId1 to contentId2.
             events.length = 0
@@ -1522,8 +1536,16 @@ describe('legacy Codex generated-image reconciliation', () => {
             socket.trigger('message', {
                 sid: session.id,
                 localId: childLocalId,
-                legacyGeneratedImageId: legacyId,
+                legacyGeneratedImageId: childLegacyId,
                 message: makeGeneratedImageMessage(contentId2, { child: true }),
+            })
+
+            // Nor may the current ID be passed off as the legacy one.
+            socket.trigger('message', {
+                sid: session.id,
+                localId: rootLocalId,
+                legacyGeneratedImageId: contentId1,
+                message: makeGeneratedImageMessage(contentId2),
             })
 
             const afterSecondReplay = store.messages.getAllMessages(session.id)
@@ -1531,6 +1553,26 @@ describe('legacy Codex generated-image reconciliation', () => {
             expect((afterSecondReplay[1]!.content as { content: { data: { message: { imageId: string } } } }).content.data.message.imageId).toBe(contentId1)
             expect(events).toHaveLength(0)
             expect(socket.roomEvents).toHaveLength(0)
+        } finally {
+            store.close()
+        }
+    })
+
+    it('does not reveal stored image IDs without session access', () => {
+        const store = new Store(':memory:')
+        try {
+            const session = store.sessions.getOrCreateSession('image-lookup', { path: '/tmp', host: 'h' }, null, 'default')
+            const socket = new FakeSocket()
+            const emitAccessError = mock(() => {})
+            registerSessionHandlers(socket as unknown as CliSocketWithData, {
+                store,
+                resolveSessionAccess: () => ({ ok: false, reason: 'access-denied' }),
+                emitAccessError,
+            })
+            const ack = mock((_response: unknown) => {})
+            socket.trigger('generated-image-id', { sid: session.id, localId: 'any' }, ack)
+            expect(ack).toHaveBeenCalledWith({ ok: false })
+            expect(emitAccessError).toHaveBeenCalledTimes(1)
         } finally {
             store.close()
         }

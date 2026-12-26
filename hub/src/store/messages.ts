@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite'
 import { prepareCached } from './statementCache'
 import { recordUserMessage } from './sessionUserActivity'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 
@@ -361,10 +361,19 @@ function extractGeneratedImageLocation(value: unknown): GeneratedImageLocation |
     return null
 }
 
+/** The image ID a stored generated-image row references; null when there is no such row. */
+export function getGeneratedImageId(db: Database, sessionId: string, localId: string): string | null {
+    const row = prepareCached(db,
+        'SELECT content FROM messages WHERE session_id = ? AND local_id = ? LIMIT 1'
+    ).get(sessionId, localId) as Pick<DbMessageRow, 'content'> | undefined
+    return row ? extractGeneratedImageLocation(decodeMessageContent(row.content))?.imageId ?? null : null
+}
+
 /**
  * Reconcile a pre-PR Codex generated-image transcript row whose stored imageId
  * is still the legacy memory-only ID (`sha256(threadId:key)`), updating only
- * that reference to a content-addressed snapshot ID recovered on replay.
+ * that reference and its MIME type to the content-addressed snapshot recovered
+ * on replay.
  *
  * Strictly compare-and-swap on `legacyGeneratedImageId`: once a row references
  * a content-addressed ID (or was created post-upgrade), subsequent replays
@@ -379,7 +388,10 @@ export function reconcileLegacyGeneratedImageMessage(
     incomingContent: unknown,
     legacyGeneratedImageId: string
 ): StoredMessage | null {
-    if (!GENERATED_IMAGE_HASH_PATTERN.test(legacyGeneratedImageId)) return null
+    // Derive the legacy ID from the row key (`codex:<threadId>:<key>`), so a
+    // content-addressed ID can never be passed off as the legacy one.
+    if (!localId.startsWith('codex:')
+        || createHash('sha256').update(localId.slice('codex:'.length)).digest('hex') !== legacyGeneratedImageId) return null
     const incoming = extractGeneratedImageLocation(incomingContent)
     if (!incoming || incoming.imageId === legacyGeneratedImageId || !GENERATED_IMAGE_HASH_PATTERN.test(incoming.imageId)) {
         return null
@@ -397,6 +409,8 @@ export function reconcileLegacyGeneratedImageMessage(
         const nextTarget: Record<string, unknown> = { ...stored.target }
         if (nextTarget.imageId === legacyGeneratedImageId) nextTarget.imageId = incoming.imageId
         if (nextTarget.image_id === legacyGeneratedImageId) nextTarget.image_id = incoming.imageId
+        // The new bytes may be a different media type, and clients pick the renderer from it.
+        if (typeof incoming.target.mimeType === 'string') nextTarget.mimeType = incoming.target.mimeType
         const nextData = stored.kind === 'root'
             ? nextTarget
             : { ...stored.data, message: nextTarget }

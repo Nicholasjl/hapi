@@ -187,6 +187,7 @@ function hasSameJsonValue(left: unknown, right: unknown): boolean {
 }
 
 export class ApiSessionClient extends EventEmitter {
+    private imageLookupRetryAt = 0
     private reconnectHandler: ((metadataRefreshed?: boolean) => void) | null = null
     onReconnect(handler: ((metadataRefreshed?: boolean) => void) | null): void { this.reconnectHandler = handler }
     private metadataAppliedHandler: (() => void) | null = null
@@ -1558,6 +1559,26 @@ if (isReconnect) {
     emitMessagesNotDispatched(localIds: string[], action: 'cancel' | 'hold', claimId?: string): void {
         if (localIds.length === 0) return
         this.emitOrQueue(() => this.socket.emit('messages-not-dispatched', { sid: this.sessionId, localIds, action, claimId }))
+    }
+
+    /**
+     * The generated-image ID the hub stores for a transcript row: null when no
+     * such row exists, undefined when the hub did not answer.
+     */
+    async getStoredGeneratedImageId(localId: string): Promise<string | null | undefined> {
+        if (this.state !== 'active' || !this.socket.connected || Date.now() < this.imageLookupRetryAt) return undefined
+        try {
+            const response = await this.socket.timeout(5_000).emitWithAck('generated-image-id', {
+                sid: this.sessionId,
+                localId
+            })
+            return response?.ok === true ? response.imageId : undefined
+        } catch (error) {
+            // An older hub never answers: do not stall a long replay on every image.
+            this.imageLookupRetryAt = Date.now() + 30_000
+            logger.debug('[API] Failed to look up a stored generated image', error)
+            return undefined
+        }
     }
 
     /** Persist a steer whose transport completed ambiguously; no consumed ACK. */

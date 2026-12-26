@@ -302,6 +302,8 @@ export interface ClientToServerEvents {
         data: { sid: string; localIds: string[]; state: 'queued' | 'dispatching'; claimId?: string },
         cb: (response: { ok: boolean; queuedLocalIds?: string[] }) => void
     ) => void
+    /** The generated-image ID stored for a transcript row; null when there is none. */
+    'generated-image-id': (data: { sid: string; localId: string }, cb: (response: { ok: true; imageId: string | null } | { ok: false }) => void) => void
     'update-metadata': (data: { sid: string; expectedVersion: number; metadata: unknown }, cb: (answer: UpdateMetadataAck) => void) => void
     'update-state': (data: { sid: string; expectedVersion: number; agentState: unknown | null }, cb: (answer: UpdateStateAck) => void) => void
     'machine-alive': (data: { machineId: string; time: number; health?: unknown }) => void
