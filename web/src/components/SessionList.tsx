@@ -1752,6 +1752,13 @@ export function SessionListSearch(props: {
             ? ScopeAiIcon
             : ScopeMetadataIcon
 
+    // Safari does not focus a clicked button, so pressing one blurs the field
+    // to nothing and the bar collapses before the click arrives. Keep the field
+    // focused for the press; keyboard activation is unaffected.
+    const keepFieldFocused = (event: MouseEvent) => {
+        if (document.activeElement === inputRef.current) event.preventDefault()
+    }
+
     const renderSearchScope = () => canSearchContent ? (
         <>
             <button
@@ -1759,6 +1766,7 @@ export function SessionListSearch(props: {
                 type="button"
                 data-testid="session-list-search-scope"
                 data-search-scope={searchMode}
+                onMouseDown={keepFieldFocused}
                 onClick={() => {
                     if (otherSearchMode === 'ai') {
                         aiSearchFue.engage()
@@ -2040,6 +2048,7 @@ export function SessionListSearch(props: {
                         type="button"
                         data-testid="session-list-ai-search-submit"
                         disabled={props.aiSearchLoading || props.value.trim().length > AI_SEARCH_MAX_QUERY_CHARACTERS}
+                        onMouseDown={keepFieldFocused}
                         onClick={() => props.onSubmitAiSearch?.()}
                         className="flex min-h-[48px] min-w-[44px] shrink-0 items-center justify-center border-l border-[var(--app-border)] text-[var(--app-link)] transition-colors hover:bg-[var(--app-subtle-bg)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)] focus-visible:ring-inset"
                         title={t('sessions.search.ai.submit')}
@@ -3747,15 +3756,24 @@ export function SessionList(props: {
         staleTime: 15_000,
         retry: false
     })
+    // A search failed and discovery has not answered since.
+    const [aiSearchRechecking, setAiSearchRechecking] = useState(false)
+    // The cache keeps the old answer through a recheck or a failed refresh, but
+    // it no longer says who would receive the history.
+    const aiSearchDiscovery = aiSearchRechecking || aiSearchAgentsQuery.isError
+        ? undefined
+        : aiSearchAgentsQuery.data
     const aiSearchDisclosure = useMemo(() => {
-        const data = aiSearchAgentsQuery.data
+        const data = aiSearchDiscovery
         if (!data) {
-            return t(aiSearchAgentsQuery.isError
+            return t(aiSearchAgentsQuery.isError && !aiSearchRechecking
                 ? 'sessions.search.ai.disclosureFailed'
                 : 'sessions.search.ai.disclosureUnknown')
         }
         if (!data.resolvedAgent) {
-            return t(data.agents.some(entry => entry.reason === AI_SEARCH_PROVIDER_MISCONFIGURED)
+            // Fixing the provider does not bring back a CLI the owner chose instead.
+            const usesProvider = data.configuredAgent === 'auto' || data.configuredAgent === 'provider'
+            return t(usesProvider && data.agents.some(entry => entry.reason === AI_SEARCH_PROVIDER_MISCONFIGURED)
                 ? 'sessions.search.ai.misconfigured'
                 : 'sessions.search.ai.unavailable')
         }
@@ -3778,9 +3796,9 @@ export function SessionList(props: {
         return t('sessions.search.ai.disclosure', {
             target: details ? `${name} (${details})` : name
         })
-    }, [aiSearchAgentsQuery.data, aiSearchAgentsQuery.isError, machineLabelsById, t])
+    }, [aiSearchDiscovery, aiSearchAgentsQuery.isError, aiSearchRechecking, machineLabelsById, t])
     const aiSearchRanker = useMemo<AiSearchExpectedRanker | null>(() => {
-        const data = aiSearchAgentsQuery.data
+        const data = aiSearchDiscovery
         if (!data?.resolvedAgent) return null
         const status = data.agents.find(entry => entry.agent === data.resolvedAgent)
         return {
@@ -3790,8 +3808,12 @@ export function SessionList(props: {
             ...(status?.usesTitleProvider ? { usesTitleProvider: true } : {}),
             ...(status?.endpointId ? { endpointId: status.endpointId } : {})
         }
-    }, [aiSearchAgentsQuery.data])
+    }, [aiSearchDiscovery])
     const refetchAiSearchAgents = aiSearchAgentsQuery.refetch
+    const recheckAiSearchRanker = useCallback(() => {
+        setAiSearchRechecking(true)
+        void refetchAiSearchAgents().finally(() => setAiSearchRechecking(false))
+    }, [refetchAiSearchAgents])
 
     const runAiSearch = useCallback(() => {
         const query = aiSearchQuery
@@ -3828,11 +3850,12 @@ export function SessionList(props: {
             .catch((error) => {
                 if (controller.signal.aborted) return
                 setAiSearchResponse(null)
+                // Whatever failed, the named ranker may be gone.
+                recheckAiSearchRanker()
                 if (error instanceof ApiError && error.status === 409) {
                     // Back to the hint, which will name the new recipient.
                     setAiSearchSubmittedKey(null)
                     setAiSearchRankerChanged(true)
-                    void refetchAiSearchAgents()
                     return
                 }
                 setAiSearchError(error instanceof Error ? error.message : t('sessions.search.ai.error'))
@@ -3840,7 +3863,7 @@ export function SessionList(props: {
             .finally(() => {
                 if (!controller.signal.aborted) setAiSearchLoading(false)
             })
-    }, [aiSearchKey, aiSearchQuery, aiSearchRanker, aiSearchTooLong, api, contentSearchSessionIds, refetchAiSearchAgents, t])
+    }, [aiSearchKey, aiSearchQuery, aiSearchRanker, aiSearchTooLong, api, contentSearchSessionIds, recheckAiSearchRanker, refetchAiSearchAgents, t])
 
     // Apply the session lens after search/time and before machine scope — so
     // machineFilters (from allSessions) stay stable. Filtering into allSessions
@@ -5688,7 +5711,7 @@ export function SessionList(props: {
                             searchMode={searchMode}
                             onSearchModeChange={setSearchMode}
                             onSubmitAiSearch={runAiSearch}
-                            aiSearchLoading={aiSearchLoading || aiSearchAgentsQuery.isLoading}
+                            aiSearchLoading={aiSearchLoading || aiSearchRechecking || aiSearchAgentsQuery.isLoading}
                             canConfigureAiSearch={props.isHubOwner}
                             searchMatchMode={searchMatchMode}
                             onSearchMatchModeChange={setSearchMatchMode}
@@ -5931,6 +5954,39 @@ export function SessionList(props: {
             ) : singleMachineItem ? (
                 <MachineSummaryRow machine={singleMachineItem} />
             ) : null}
+            {/* Always shown while AI search can submit, including over earlier
+                results, so it names what the next submit is bound to. Outside the
+                scroller, so it stays in view beside the submit button. */}
+            {props.sessions.length > 0 && aiSearchActive ? (
+                <div className="space-y-1 px-4 py-1.5 text-xs leading-relaxed">
+                    {aiSearchRankerChanged ? (
+                        <p role="alert" className="font-medium text-[var(--app-fg)]">
+                            {t('sessions.search.ai.rankerChanged')}
+                        </p>
+                    ) : null}
+                    {aiSearchTooLong ? (
+                        <p role="alert" className="font-medium text-[var(--app-fg)]">
+                            {t('sessions.search.ai.tooLong', {
+                                count: aiSearchQuery.length,
+                                max: AI_SEARCH_MAX_QUERY_CHARACTERS
+                            })}
+                        </p>
+                    ) : null}
+                    <p data-testid="ai-search-disclosure" className="text-[var(--app-hint)]">
+                        {aiSearchDisclosure}
+                        {props.isHubOwner && aiSearchDiscovery ? (
+                            <>
+                                {' '}
+                                <AiSearchSettingsLink className="whitespace-nowrap">
+                                    {t(aiSearchRanker
+                                        ? 'sessions.search.ai.changeLink'
+                                        : 'sessions.search.ai.setUpLink')}
+                                </AiSearchSettingsLink>
+                            </>
+                        ) : null}
+                    </p>
+                </div>
+            ) : null}
             </div>
 
             <div className="relative flex min-h-0 flex-1 flex-col">
@@ -5995,39 +6051,6 @@ export function SessionList(props: {
                 {props.sessions.length > 0 && contentSearchError ? (
                     <div className="px-4 py-8 text-center text-sm text-[var(--app-hint)]">
                         {t('sessions.search.content.error')}
-                    </div>
-                ) : null}
-
-                {/* Always shown while AI search can submit, including over earlier
-                    results, so it names what the next submit is bound to. */}
-                {props.sessions.length > 0 && aiSearchActive ? (
-                    <div className="space-y-1 px-4 py-1.5 text-xs leading-relaxed">
-                        {aiSearchRankerChanged ? (
-                            <p role="alert" className="font-medium text-[var(--app-fg)]">
-                                {t('sessions.search.ai.rankerChanged')}
-                            </p>
-                        ) : null}
-                        {aiSearchTooLong ? (
-                            <p role="alert" className="font-medium text-[var(--app-fg)]">
-                                {t('sessions.search.ai.tooLong', {
-                                    count: aiSearchQuery.length,
-                                    max: AI_SEARCH_MAX_QUERY_CHARACTERS
-                                })}
-                            </p>
-                        ) : null}
-                        <p data-testid="ai-search-disclosure" className="text-[var(--app-hint)]">
-                            {aiSearchDisclosure}
-                            {props.isHubOwner && aiSearchAgentsQuery.data ? (
-                                <>
-                                    {' '}
-                                    <AiSearchSettingsLink className="whitespace-nowrap">
-                                        {t(aiSearchRanker
-                                            ? 'sessions.search.ai.changeLink'
-                                            : 'sessions.search.ai.setUpLink')}
-                                    </AiSearchSettingsLink>
-                                </>
-                            ) : null}
-                        </p>
                     </div>
                 ) : null}
 
@@ -6107,6 +6130,8 @@ export function SessionList(props: {
                                 key={s.id}
                                 onRequestDelete={setDeleteTarget}
                                 session={s}
+                                // Members are not nested here, but the menu still acts on the group.
+                                groupMembers={allGroupMembersByLeader.get(s.id)}
                                 onSelect={props.onSelect}
                                 showPath={false}
                                 api={api}

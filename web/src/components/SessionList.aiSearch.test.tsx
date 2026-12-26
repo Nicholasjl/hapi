@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterContextProvider } from '@tanstack/react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -102,6 +102,40 @@ describe('SessionList AI search', () => {
             expectedRanker: { agent: 'provider', model: 'small', endpointId: 'e1' },
             sessionIds: expect.arrayContaining(['newest', 'middle', 'oldest'])
         }))
+    })
+
+    it('switches scope and submits from a focused field when a click does not move focus', async () => {
+        // Safari: unless the press is prevented, the field blurs with no new focus target.
+        const safariClick = (testId: string) => {
+            const input = screen.getByRole('searchbox')
+            input.focus()
+            const button = screen.getByTestId(testId)
+            if (fireEvent.mouseDown(button)) fireEvent.blur(input, { relatedTarget: null })
+            if (button.isConnected) fireEvent.click(button)
+        }
+        const { aiSearchSessions } = setup([newest])
+        fireEvent.click(screen.getByRole('button', { name: /^Search sessions/ }))
+        safariClick('session-list-search-scope')
+        safariClick('session-list-search-scope')
+        fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'race' } })
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('small'))
+        safariClick('session-list-ai-search-submit')
+
+        expect(screen.getByRole('searchbox')).toBeInTheDocument()
+        expect(aiSearchSessions).toHaveBeenCalledTimes(1)
+    })
+
+    it('offers to dissolve a group from its ranked leader', async () => {
+        const leader = { ...oldest, active: true }
+        const member = { ...newest, active: true, metadata: { ...newest.metadata!, groupLeaderId: leader.id } }
+        setup([leader, middle, member])
+        enterAiQuery()
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('small'))
+        fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter' })
+        const results = await screen.findByTestId('ai-search-results')
+
+        fireEvent.contextMenu(within(results).getByText('Oldest work'))
+        expect(screen.getByRole('menuitem', { name: 'Dissolve group' })).toBeInTheDocument()
     })
 
     it('names the title provider as recipient before anything is submitted', async () => {
@@ -266,6 +300,19 @@ describe('SessionList AI search', () => {
         expect(screen.queryByTestId('ai-search-ready')).not.toBeInTheDocument()
     })
 
+    it('does not blame the provider settings when a pinned CLI is unavailable', async () => {
+        const { getAiSearchAgents } = setup([newest])
+        getAiSearchAgents.mockResolvedValue({
+            configuredAgent: 'pi', resolvedAgent: null, resolvedModel: null,
+            agents: [
+                { agent: 'provider', available: false, reason: 'misconfigured' },
+                { agent: 'pi', available: false, reason: 'no_capable_runner' }
+            ]
+        })
+        enterAiQuery()
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('No AI search ranker is available'))
+    })
+
     it('does not submit until the recipient is known', async () => {
         const { aiSearchSessions, getAiSearchAgents } = setup([newest])
         getAiSearchAgents.mockImplementation(() => new Promise(() => {}))
@@ -290,6 +337,70 @@ describe('SessionList AI search', () => {
 
         await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('pi (other)'))
         expect(screen.getByRole('alert')).toHaveTextContent('nothing was sent')
+        expect(aiSearchSessions).toHaveBeenCalledTimes(1)
+    })
+
+    it('stops naming a ranker that went offline until discovery finds one', async () => {
+        const { aiSearchSessions, getAiSearchAgents } = setup([newest])
+        enterAiQuery()
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('small'))
+        const pressEnter = () => fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter' })
+
+        aiSearchSessions.mockRejectedValueOnce(new ApiError('ranker offline', 503))
+        getAiSearchAgents.mockResolvedValue({
+            configuredAgent: 'auto', resolvedAgent: null, resolvedModel: null,
+            agents: [{ agent: 'pi', available: false, reason: 'no_capable_runner' }]
+        })
+        pressEnter()
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('No AI search ranker is available'))
+        expect(screen.getByText('ranker offline')).toBeInTheDocument()
+
+        // Finding a ranker again only names it; sending takes another submit.
+        getAiSearchAgents.mockResolvedValue({
+            configuredAgent: 'auto', resolvedAgent: 'pi', resolvedModel: 'other',
+            agents: [{ agent: 'pi', available: true }]
+        })
+        pressEnter()
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('pi (other)'))
+        expect(aiSearchSessions).toHaveBeenCalledTimes(1)
+        pressEnter()
+        expect(aiSearchSessions).toHaveBeenCalledTimes(2)
+    })
+
+    it.each([409, 502, 503])('sends nothing while the ranker is rechecked after a %i', async (status) => {
+        const { aiSearchSessions, getAiSearchAgents } = setup([newest])
+        enterAiQuery()
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('small'))
+        const pressEnter = () => fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter' })
+
+        aiSearchSessions.mockRejectedValueOnce(new ApiError('rejected', status))
+        let answer!: (value: AiSearchAgentsResponse) => void
+        getAiSearchAgents.mockImplementation(() => new Promise((resolve) => { answer = resolve }))
+        pressEnter()
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('Checking which ranker'))
+        expect(screen.getByTestId('session-list-ai-search-submit')).toBeDisabled()
+        pressEnter()
+        expect(aiSearchSessions).toHaveBeenCalledTimes(1)
+
+        answer({
+            configuredAgent: 'auto', resolvedAgent: 'pi', resolvedModel: 'other',
+            agents: [{ agent: 'pi', available: true }]
+        })
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('pi (other)'))
+        expect(aiSearchSessions).toHaveBeenCalledTimes(1)
+        pressEnter()
+        expect(aiSearchSessions).toHaveBeenCalledTimes(2)
+    })
+
+    it('does not keep naming the old recipient when the refresh fails', async () => {
+        const { aiSearchSessions, getAiSearchAgents } = setup([newest])
+        enterAiQuery()
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).toHaveTextContent('small'))
+        aiSearchSessions.mockRejectedValueOnce(new ApiError('settings unreadable', 503))
+        getAiSearchAgents.mockRejectedValue(new ApiError('settings unreadable', 503))
+        fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter' })
+
+        await waitFor(() => expect(screen.getByTestId('ai-search-disclosure')).not.toHaveTextContent('small'))
         expect(aiSearchSessions).toHaveBeenCalledTimes(1)
     })
 })
