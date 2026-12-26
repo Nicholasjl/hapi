@@ -74,6 +74,7 @@ class FakeEventSource {
 
 function renderUseSSE(options?: {
     onDisconnect?: (reason: string) => void
+    scope?: 'full' | 'global'
 }) {
     const queryClient = new QueryClient()
     const wrapper = ({ children }: { children: ReactNode }) =>
@@ -84,7 +85,8 @@ function renderUseSSE(options?: {
         baseUrl: 'http://hub.test',
         subscription: { all: true },
         onEvent: () => {},
-        onDisconnect: options?.onDisconnect
+        onDisconnect: options?.onDisconnect,
+        scope: options?.scope
     }), { wrapper })
     return { ...hook, queryClient }
 }
@@ -327,6 +329,50 @@ describe('useSSE scratchlist status invalidation', () => {
     })
 })
 
+describe('useSSE session list refresh', () => {
+    beforeEach(() => {
+        vi.useFakeTimers()
+        FakeEventSource.instances = []
+        vi.stubGlobal('EventSource', FakeEventSource)
+    })
+
+    afterEach(() => {
+        vi.unstubAllGlobals()
+        vi.useRealTimers()
+    })
+
+    it('does not request the list again for every replayed event', async () => {
+        const { queryClient } = renderUseSSE({ scope: 'global' })
+        const source = FakeEventSource.instances[0]!
+        source.simulateOpen()
+        let consumed = 0
+        const seenByRequest: number[] = []
+        const api = {
+            getSessions: async () => {
+                seenByRequest.push(consumed)
+                await new Promise((resolve) => setTimeout(resolve, 300))
+                return { sessions: [] }
+            }
+        } as unknown as ApiClient
+        const wrapper = ({ children }: { children: ReactNode }) =>
+            createElement(QueryClientProvider, { client: queryClient }, children)
+        renderHook(() => useSessions(api), { wrapper })
+        await act(() => vi.advanceTimersByTimeAsync(400))
+        seenByRequest.length = 0
+
+        await act(async () => {
+            for (; consumed < 100; consumed++) {
+                source.simulateMessage({ type: 'messages-consumed', sessionId: 'session-1', localIds: [`m${consumed}`], invokedAt: 1 })
+                await vi.advanceTimersByTimeAsync(20)
+            }
+            await vi.advanceTimersByTimeAsync(5_000)
+        })
+
+        expect(seenByRequest.length).toBeLessThanOrEqual(3)
+        // The last request starts after the last event, so nothing is missed.
+        expect(seenByRequest.at(-1)).toBe(100)
+    })
+})
 function makeSummary(overrides: Partial<SessionSummary> = {}): SessionSummary {
     return {
         id: 'session-1',

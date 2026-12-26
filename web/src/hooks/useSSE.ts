@@ -28,6 +28,7 @@ import type {
 import { observeSessionDetail } from '@/lib/sessionDetailRead'
 import { observeSessionMembership } from '@/lib/sessionListRead'
 import { queryKeys } from '@/lib/query-keys'
+import { refreshSessionList } from '@/lib/sessionListRefresh'
 import { applyAgyCatalogAnnouncement } from '@/lib/agyCatalogAnnouncement'
 import { clearMessageWindow, getMessageWindowState, ingestIncomingMessages, markMessagesConsumed, markMessagesIndeterminate, markMessagesDispatching, markMessagesRequeued, removeOptimisticMessage, updateMessageStatus } from '@/lib/message-window-store'
 import {
@@ -448,7 +449,7 @@ export function useSSE(options: {
 
             const tasks: Array<Promise<unknown>> = []
             if (shouldInvalidateSessions) {
-                tasks.push(queryClient.invalidateQueries({ queryKey: queryKeys.sessions }))
+                refreshSessionList(queryClient)
             }
             for (const sessionId of sessionIds) {
                 tasks.push(queryClient.invalidateQueries({ queryKey: queryKeys.session(sessionId) }))
