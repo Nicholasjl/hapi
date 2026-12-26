@@ -23,6 +23,8 @@ import { TurnStore } from './turnStore'
 import { SESSION_RECEIPTS_TABLE_SQL, SessionReceiptStore } from './sessionReceipts'
 import { UsageStore } from './usageStore'
 import { WorkGraphStore } from './workGraphStore'
+import { createOutboxCursorTable, OutboxCursorStore } from './outboxCursorStore'
+import { ReplicationLog } from '../ha/replicationLog'
 import {
     backfillMessageContentSearchLookup,
     backfillMessageContentSearchShortIndex,
@@ -109,6 +111,9 @@ export class Store {
     readonly usage: UsageStore
     readonly turns: TurnStore
     readonly workGraph: WorkGraphStore
+    readonly outboxCursors: OutboxCursorStore
+    /** Present only when opened with `replication: true`. */
+    readonly replication: ReplicationLog | null
 
     /**
      * Filesystem path of the underlying SQLite database, or ':memory:' for
@@ -119,7 +124,7 @@ export class Store {
         return this._dbPath
     }
 
-    constructor(dbPath: string) {
+    constructor(dbPath: string, options: { replication?: boolean } = {}) {
         this._dbPath = dbPath
         if (dbPath !== ':memory:' && !dbPath.startsWith('file::memory:')) {
             const dir = dirname(dbPath)
@@ -140,10 +145,20 @@ export class Store {
 
         this.db = new Database(dbPath, { create: true, readwrite: true, strict: true })
         this.db.exec('PRAGMA journal_mode = WAL')
-        this.db.exec('PRAGMA synchronous = NORMAL')
+        // A cluster member vouches for the writes it holds, so a power failure must not undo them.
+        this.db.exec(`PRAGMA synchronous = ${options.replication ? 'FULL' : 'NORMAL'}`)
         this.db.exec('PRAGMA foreign_keys = ON')
         this.db.exec('PRAGMA busy_timeout = 5000')
+        const versionBeforeInit = this.getUserVersion()
+        const changesBeforeInit = this.getTotalChanges()
         this.initSchema()
+        // Rows written before the log is attached never reach a replica.
+        if (!options.replication
+            || versionBeforeInit !== SCHEMA_VERSION
+            || this.getTotalChanges() !== changesBeforeInit) {
+            ReplicationLog.invalidate(this.db)
+        }
+        this.replication = options.replication ? ReplicationLog.attach(this.db) : null
         // Only in-flight usage scans need to distinguish display-order changes
         // from transcript rewrites. Valid persisted cursors move with append epochs.
         this.db.exec(`
@@ -181,6 +196,7 @@ export class Store {
         this.usage = new UsageStore(this.db)
         this.turns = new TurnStore(this.db)
         this.workGraph = new WorkGraphStore(this.db)
+        this.outboxCursors = new OutboxCursorStore(this.db)
     }
 
     /**
@@ -420,6 +436,7 @@ export class Store {
             this.assertRequiredTablesPresent()
             this.ensureUsageScanParserVersion()
             this.ensureUninvokedLocalMessageIndex()
+            createOutboxCursorTable(this.db)
             return
         }
 
@@ -552,6 +569,7 @@ export class Store {
         this.assertRequiredTablesPresent()
         this.ensureUsageScanParserVersion()
         this.ensureUninvokedLocalMessageIndex()
+        createOutboxCursorTable(this.db)
         this.setUserVersion(SCHEMA_VERSION)
     }
 
@@ -1649,6 +1667,11 @@ export class Store {
                 ON messages(session_id, seq)
                 WHERE invoked_at IS NULL AND local_id IS NOT NULL
         `)
+    }
+
+    private getTotalChanges(): number {
+        const row = this.db.prepare('SELECT total_changes() AS changes').get() as { changes: number }
+        return row.changes
     }
 
     private getUserVersion(): number {

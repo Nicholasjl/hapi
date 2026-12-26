@@ -286,6 +286,10 @@ export class TerminalManager {
         this.cleanup(terminalId)
     }
 
+    hasTerminals(): boolean {
+        return this.terminals.size > 0
+    }
+
     closeAll(): void {
         for (const terminalId of this.terminals.keys()) {
             this.cleanup(terminalId)

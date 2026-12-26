@@ -13,6 +13,31 @@ function createEngine(store: Store, events: SyncEvent[]) {
 }
 
 describe('session conversation content', () => {
+    it('keeps timers running while a cluster hub loads a large history', async () => {
+        const store = new Store(':memory:')
+        for (let i = 0; i < 40; i += 1) {
+            store.sessions.getOrCreateSession(`session-${i}`, { path: '/work', host: 'test' }, null, 'default')
+        }
+        const refresh = store.sessions.getSession.bind(store.sessions)
+        store.sessions.getSession = (id) => {
+            Bun.sleepSync(10)
+            return refresh(id)
+        }
+        const io = { of: () => ({ adapter: { rooms: new Map() }, to: () => ({ emit() {} }) }) }
+        const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never, async () => {}, true)
+        let renewals = 0
+        const renewal = setInterval(() => { renewals += 1 }, 20)
+        try {
+            await engine.load()
+            expect(renewals).toBeGreaterThan(1)
+            expect(engine.getSessions()).toHaveLength(40)
+        } finally {
+            clearInterval(renewal)
+            engine.stop()
+            store.close()
+        }
+    })
+
     it('clears the durable import label after admitting new input', async () => {
         const store = new Store(':memory:')
         const engine = createEngine(store, [])

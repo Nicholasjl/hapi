@@ -253,6 +253,9 @@ function nativeIdDedupKey(field: NativeSessionIdField, machineId: string | null,
     return JSON.stringify([field, machineId, value])
 }
 
+/** Longest stretch of loading before other work gets a turn. */
+const RELOAD_BATCH_MS = 100
+
 export class SessionCache {
     private readonly sessions: Map<string, Session> = new Map()
     private readonly lastBroadcastAtBySessionId: Map<string, number> = new Map()
@@ -627,6 +630,17 @@ export class SessionCache {
         const sessions = this.store.sessions.getSessions()
         for (const session of sessions) {
             this.refreshSession(session.id)
+        }
+    }
+
+    /** Like {@link reloadAll}, but lets timers and I/O run while a large history loads. */
+    async reloadAllInBatches(): Promise<void> {
+        let batchStartedAt = performance.now()
+        for (const session of this.store.sessions.getSessions()) {
+            this.refreshSession(session.id)
+            if (performance.now() - batchStartedAt < RELOAD_BATCH_MS) continue
+            await new Promise<void>((resolve) => setImmediate(resolve))
+            batchStartedAt = performance.now()
         }
     }
 

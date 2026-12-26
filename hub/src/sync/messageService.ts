@@ -224,6 +224,9 @@ export class MessageService {
      */
     private readonly translationSendChains = new Map<string, Promise<unknown>>()
 
+    /** Keeps prompts in order while they wait for confirmation. */
+    private confirmedDeliveries: Promise<void> = Promise.resolve()
+
     constructor(
         private readonly store: Store,
         private readonly io: Server,
@@ -231,8 +234,49 @@ export class MessageService {
         private readonly onSessionActivity?: (sessionId: string, updatedAt: number) => void,
         private readonly inputTranslation?: InputTranslationService,
         /** Hub-wide `translateInputByDefault`, used when a session has no explicit choice. */
-        private readonly readTranslateInputDefault?: () => Promise<boolean>
+        private readonly readTranslateInputDefault?: () => Promise<boolean>,
+        private readonly confirmWrites?: () => Promise<void>
     ) {
+    }
+
+    /**
+     * Hand a stored prompt to the session's agent. In a cluster it waits until
+     * the prompt would survive a failover: otherwise the agent could execute a
+     * prompt that the next primary has never heard of.
+     */
+    private deliverToCli(sessionId: string, msg: StoredMessageForDelivery, content: unknown): void {
+        const emit = () => {
+            this.io.of('/cli').to(`session:${sessionId}`).emit('update', {
+                id: msg.id,
+                seq: msg.seq,
+                createdAt: msg.createdAt,
+                body: {
+                    t: 'new-message' as const,
+                    sid: sessionId,
+                    message: {
+                        id: msg.id,
+                        seq: msg.seq,
+                        createdAt: msg.createdAt,
+                        localId: msg.localId,
+                        content
+                    }
+                }
+            })
+        }
+        const { confirmWrites } = this
+        if (!confirmWrites) {
+            emit()
+            return
+        }
+        this.confirmedDeliveries = this.confirmedDeliveries.then(async () => {
+            await confirmWrites()
+            // It may have been cancelled, held back or consumed while waiting.
+            const { status } = this.store.messages.lookupQueuedMessage(sessionId, msg.id)
+            if (status === 'queued' || status === 'dispatching') emit()
+        }).catch((error) => {
+            // The prompt is still queued, and is offered again on the next heartbeat.
+            console.error('[HA] Prompt not delivered yet:', error)
+        })
     }
 
     private forgetScheduledMatureNotified(localIds: Iterable<string>): void {
@@ -839,6 +883,7 @@ export class MessageService {
             && cancelResult !== 'removed') {
             return { status: 'retry-unavailable', localId: lookup.localId }
         }
+        await this.confirmWrites?.()
         const refreshed = this.store.messages.lookupQueuedMessage(sessionId, messageId)
         if (refreshed.status === 'invoked') {
             return { status: 'invoked', message: toDecryptedMessage(refreshed.message) }
@@ -1107,23 +1152,7 @@ export class MessageService {
         // as future when it has already become past by the time we check.
         const isFutureScheduled = msg.scheduledAt !== null && msg.scheduledAt > Date.now()
         if (shouldEmitToCli && !isFutureScheduled && !this.store.isOpenCodeClearDeliveryGated(actualSessionId)) {
-            const update = {
-                id: msg.id,
-                seq: msg.seq,
-                createdAt: msg.createdAt,
-                body: {
-                    t: 'new-message' as const,
-                    sid: actualSessionId,
-                    message: {
-                        id: msg.id,
-                        seq: msg.seq,
-                        createdAt: msg.createdAt,
-                        localId: msg.localId,
-                        content: cliContent
-                    }
-                }
-            }
-            this.io.of('/cli').to(`session:${actualSessionId}`).emit('update', update)
+            this.deliverToCli(actualSessionId, msg, cliContent)
         }
 
         // Always emit message-received to Web SSE so the floating bar renders.
@@ -1206,23 +1235,7 @@ export class MessageService {
         const queued = this.store.messages.getImmediateQueuedLocalMessages(sessionId)
         if (queued.length === 0 || this.store.isOpenCodeClearDeliveryGated(sessionId)) return 0
         for (const msg of queued) {
-            const update = {
-                id: msg.id,
-                seq: msg.seq,
-                createdAt: msg.createdAt,
-                body: {
-                    t: 'new-message' as const,
-                    sid: sessionId,
-                    message: {
-                        id: msg.id,
-                        seq: msg.seq,
-                        createdAt: msg.createdAt,
-                        localId: msg.localId,
-                        content: contentForDeferredDelivery(msg.content)
-                    }
-                }
-            }
-            this.io.of('/cli').to(`session:${sessionId}`).emit('update', update)
+            this.deliverToCli(sessionId, msg, contentForDeferredDelivery(msg.content))
         }
         return queued.length
     }
@@ -1233,23 +1246,7 @@ export class MessageService {
         const queued = this.store.messages.getUninvokedLocalMessages(sessionId, { deliverableOnly: true })
             .filter((msg) => msg.scheduledAt === null || msg.scheduledAt <= now)
         for (const msg of queued) {
-            const update = {
-                id: msg.id,
-                seq: msg.seq,
-                createdAt: msg.createdAt,
-                body: {
-                    t: 'new-message' as const,
-                    sid: sessionId,
-                    message: {
-                        id: msg.id,
-                        seq: msg.seq,
-                        createdAt: msg.createdAt,
-                        localId: msg.localId,
-                        content: contentForDeferredDelivery(msg.content)
-                    }
-                }
-            }
-            this.io.of('/cli').to(`session:${sessionId}`).emit('update', update)
+            this.deliverToCli(sessionId, msg, contentForDeferredDelivery(msg.content))
         }
         return queued.length
     }
@@ -1267,41 +1264,24 @@ export class MessageService {
      * has already shift()-ed the row when cancel arrives, a non-positive cancel
      * ACK leaves the row indeterminate; only an explicit consumed ACK stamps it
      * invoked. See messageService.test.ts "cancel × mature race". */
-    releaseMatureScheduledMessages(now: number, skipSessionIds?: ReadonlySet<string>): void {
+    releaseMatureScheduledMessages(now: number, isHeld: (sessionId: string) => boolean = () => false): void {
         const mature = this.store.messages.getMatureScheduledMessages(now)
         const maturedSessionIds = new Set<string>()
-        const deliveryGateBySession = new Map<string, boolean>()
+        const heldBySession = new Map<string, boolean>()
         for (const msg of mature) {
-            let deliveryGated = deliveryGateBySession.get(msg.sessionId)
-            if (deliveryGated === undefined) {
-                deliveryGated = this.store.isOpenCodeClearDeliveryGated(msg.sessionId)
-                deliveryGateBySession.set(msg.sessionId, deliveryGated)
+            let held = heldBySession.get(msg.sessionId)
+            if (held === undefined) {
+                // Reads the session row, so only sessions with a due message are checked.
+                held = this.store.isOpenCodeClearDeliveryGated(msg.sessionId) || isHeld(msg.sessionId)
+                heldBySession.set(msg.sessionId, held)
             }
-            if (skipSessionIds?.has(msg.sessionId) || deliveryGated) {
-                continue
-            }
+            if (held) continue
             const localId = msg.localId
             if (typeof localId === 'string' && !this.scheduledMatureNotifiedLocalIds.has(localId)) {
                 this.scheduledMatureNotifiedLocalIds.add(localId)
                 maturedSessionIds.add(msg.sessionId)
             }
-            const update = {
-                id: msg.id,
-                seq: msg.seq,
-                createdAt: msg.createdAt,
-                body: {
-                    t: 'new-message' as const,
-                    sid: msg.sessionId,
-                    message: {
-                        id: msg.id,
-                        seq: msg.seq,
-                        createdAt: msg.createdAt,
-                        localId: msg.localId,
-                        content: contentForDeferredDelivery(msg.content)
-                    }
-                }
-            }
-            this.io.of('/cli').to(`session:${msg.sessionId}`).emit('update', update)
+            this.deliverToCli(msg.sessionId, msg, contentForDeferredDelivery(msg.content))
             // NOTE: do NOT call markMessagesInvoked here (pitfall #2).
             // CLI ack (messages-consumed) will handle invoked_at stamping.
         }

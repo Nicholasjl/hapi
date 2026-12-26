@@ -1394,6 +1394,33 @@ describe('MessageService.sendMessage deliveryMode', () => {
         expect(gateChecks).toBe(0)
     })
 
+    it('in a cluster delivers prompts on every path only once confirmed, in order, unless cancelled', async () => {
+        const store = makeStore()
+        const session = makeSession(store, 'confirmed-delivery')
+        const { io, cliEmitted } = makeTrackingIo()
+        const confirmed = Promise.withResolvers<void>()
+        const service = new MessageService(
+            store, io, makePublisher() as any, undefined, undefined, undefined, () => confirmed.promise
+        )
+
+        for (const localId of ['first', 'cancelled', 'last']) {
+            await service.sendMessage(session.id, { text: localId, localId })
+        }
+        service.replayImmediateQueuedMessages(session.id)
+        service.releaseDeliverableQueuedMessages(session.id)
+        store.messages.addMessage(session.id, { role: 'user' }, 'scheduled', Date.now() - 1)
+        service.releaseMatureScheduledMessages(Date.now())
+        await Bun.sleep(5)
+        expect(cliEmitted).toEqual([])
+
+        const cancelled = store.messages.lookupQueuedMessage(session.id, 'cancelled')
+        expect(cancelled.status).toBe('queued')
+        store.messages.deleteQueuedMessageById(session.id, 'cancelled')
+        confirmed.resolve()
+        await Bun.sleep(5)
+        const delivered = cliEmitted.map((update: any) => update.body.message.localId)
+        expect(delivered).toEqual(['first', 'last', 'first', 'last', 'first', 'last', 'scheduled'])
+    })
     it('persists Pi steer provenance but downgrades every deferred CLI delivery to queue', async () => {
         const store = makeStore()
         const session = store.sessions.getOrCreateSession(
@@ -1661,6 +1688,28 @@ describe('MessageService.releaseMatureScheduledMessages', () => {
 
         const matured = publisher.events.filter((event) => event.type === 'scheduled-matured')
         expect(matured).toEqual([{ type: 'scheduled-matured', sessionId: session.id }])
+    })
+
+    it('withholds messages of held sessions and checks only sessions with a due message', () => {
+        const store = makeStore()
+        const held = makeSession(store, 'release-held')
+        const free = makeSession(store, 'release-free')
+        makeSession(store, 'release-nothing-due')
+        const { io, cliEmitted } = makeTrackingIo()
+        const now = Date.now()
+        for (const session of [held, free]) {
+            store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'hi' } }, `local-${session.id}`, now - 1000)
+        }
+        const checked: string[] = []
+
+        const service = new MessageService(store, io, makePublisher() as any)
+        service.releaseMatureScheduledMessages(now, (sessionId) => {
+            checked.push(sessionId)
+            return sessionId === held.id
+        })
+
+        expect(cliEmitted).toHaveLength(1)
+        expect(checked.sort()).toEqual([held.id, free.id].sort())
     })
 
     it('does NOT re-emit scheduled-matured on later ticks while CLI ack is pending', async () => {

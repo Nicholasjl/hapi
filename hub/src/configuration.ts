@@ -185,20 +185,13 @@ class Configuration {
 
     /** Create configuration asynchronously */
     static async create(): Promise<Configuration> {
-        // 1. Determine data directory (env only - not persisted)
-        const dataDir = process.env.HAPI_HOME
-            ? process.env.HAPI_HOME.replace(/^~/, homedir())
-            : join(homedir(), '.hapi')
+        // 1-2. Determine data directory and DB path (env only - not persisted)
+        const { dataDir, dbPath } = resolveStoragePaths()
 
         // Ensure data directory exists before loading settings
         if (!existsSync(dataDir)) {
             mkdirSync(dataDir, { recursive: true })
         }
-
-        // 2. Determine DB path (env only - not persisted)
-        const dbPath = process.env.DB_PATH
-            ? process.env.DB_PATH.replace(/^~/, homedir())
-            : join(dataDir, 'hapi.db')
 
         // 3. Load hub settings (with persistence)
         const settingsResult = await loadServerSettings(dataDir)
@@ -249,6 +242,17 @@ class Configuration {
         this.githubPrAwareness = enabled
         ;(this.sources as { githubPrAwareness: ConfigSource }).githubPrAwareness = 'file'
     }
+}
+
+/** Where this hub keeps its data. Known before any setting is loaded. */
+export function resolveStoragePaths(): { dataDir: string; dbPath: string } {
+    const dataDir = process.env.HAPI_HOME
+        ? process.env.HAPI_HOME.replace(/^~/, homedir())
+        : join(homedir(), '.hapi')
+    const dbPath = process.env.DB_PATH
+        ? process.env.DB_PATH.replace(/^~/, homedir())
+        : join(dataDir, 'hapi.db')
+    return { dataDir, dbPath }
 }
 
 // Singleton instance (set by createConfiguration)

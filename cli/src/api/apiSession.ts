@@ -9,7 +9,6 @@ import { backoff } from '@/utils/time'
 import { apiValidationError } from '@/utils/errorUtils'
 import { AsyncLock } from '@/utils/lock'
 import type { RawJSONLines } from '@/claude/types'
-import { configuration } from '@/configuration'
 import { AGENT_MESSAGE_PAYLOAD_TYPE } from "@hapi/protocol"
 import type { SessionEndReason } from '@hapi/protocol'
 import type { ClientToServerEvents, ServerToClientEvents, TerminalOutputPayload, Update } from '@hapi/protocol'
@@ -134,6 +133,9 @@ type PendingOutboundEvent = {
 }
 
 import { SESSION_KEEP_ALIVE_INTERVAL_MS } from './keepAlive'
+import { HubOutbox } from './hubOutbox'
+import { HubEntry } from './hubEntry'
+import { followNewestHub } from './hubTerm'
 
 export { SESSION_KEEP_ALIVE_INTERVAL_MS }
 const MAX_PENDING_DROPPABLE_EVENTS = 256
@@ -214,6 +216,7 @@ export class ApiSessionClient extends EventEmitter {
     private pendingMessageCallback: ((message: UserMessage, localId?: string) => void) | null = null
     private cancelQueuedMessageCallback: ((localId: string) => QueueCancelResult | Promise<QueueCancelResult>) | null = null
     private retryQueuedMessageCallback: ((localId: string) => boolean | Promise<boolean>) | null = null
+    private readonly outbox: HubOutbox
     private readonly incomingFilter = new IncomingMessageFilter()
     private reconciledRewindOperationId: string | undefined
     // truncateFromLocalId of the Claude rewind intent last seen in metadata.
@@ -233,6 +236,9 @@ export class ApiSessionClient extends EventEmitter {
      * a session-end buffered while offline.
      */
     private sessionEnded = false
+    private readonly hubEntry = new HubEntry(
+        () => !this.latestKeepAlive?.thinking && !this.terminalManager.hasTerminals()
+    )
     readonly rpcHandlerManager: RpcHandlerManager
     private readonly terminalManager: TerminalManager
     private agentTerminalResize: ((cols: number, rows: number) => void) | null = null
@@ -293,7 +299,7 @@ export class ApiSessionClient extends EventEmitter {
             registerCommonHandlers(this.rpcHandlerManager, this.metadata.path, this.sessionId)
         }
 
-        this.socket = io(`${configuration.apiUrl}/cli`, {
+        this.socket = io(`${this.hubEntry.url}/cli`, {
             auth: {
                 token: this.token,
                 clientType: 'session-scoped' as const,
@@ -309,6 +315,10 @@ export class ApiSessionClient extends EventEmitter {
             ...buildSocketIoExtraHeaderOptions()
         })
 
+        this.hubEntry.attach(this.socket)
+        this.outbox = new HubOutbox(this.socket)
+        const isNewestHub = followNewestHub(this.socket, () => this.outbox.enable())
+
         this.terminalManager = new TerminalManager({
             sessionId: this.sessionId,
             getSessionPath: () => this.metadata?.path ?? null,
@@ -320,6 +330,7 @@ export class ApiSessionClient extends EventEmitter {
 
         this.socket.on('connect', () => {
             logger.debug('Socket connected successfully')
+            this.outbox.resend()
             this.emit('connection-start')
             this.awaitingMaterializedConnection = false
             this.rpcHandlerManager.onSocketConnect(this.socket)
@@ -358,6 +369,7 @@ if (isReconnect) {
         })
 
         this.socket.on('rpc-request', async (data: { method: string; params: string; requestId?: string }, callback: (response: string) => void) => {
+            if (!isNewestHub()) return
             callback(await this.rpcHandlerManager.handleRequest(data))
         })
 
@@ -451,7 +463,7 @@ if (isReconnect) {
 
         this.socket.on('update', async (data: Update, ack?: (response: { removed: boolean; inFlight?: boolean; indeterminate?: boolean; accepted?: boolean; consumed?: boolean }) => void) => {
             try {
-                if (!data.body) return
+                if (!data.body || !isNewestHub()) return
 
                 if (data.body.t === 'new-message') {
                     this.handleIncomingMessage(data.body.message)
@@ -962,7 +974,7 @@ if (isReconnect) {
     async reportOpenCodeRewind(report: import('@hapi/protocol/apiTypes').OpenCodeRewindReport): Promise<import('@hapi/protocol/schemas').OpenCodeRewindOperation> {
         const before = await this.readRewindMetadata()
         if (!before) throw new Error('Cannot reconcile Hub rewind reservation')
-        const response = await axios.post(`${configuration.apiUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}/opencode-rewind`,
+        const response = await axios.post(`${this.hubEntry.url}/cli/sessions/${encodeURIComponent(this.sessionId)}/opencode-rewind`,
             { report, expectedVersion: before.version }, { headers: buildHubRequestHeaders({ Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' }), timeout: 15_000 })
         const { OpenCodeRewindSchema } = await import('@hapi/protocol/schemas')
         const operation = OpenCodeRewindSchema.parse(response.data?.operation)
@@ -973,7 +985,7 @@ if (isReconnect) {
     async refreshMetadata(): Promise<boolean> {
         try {
             const response = await axios.get(
-                `${configuration.apiUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}`,
+                `${this.hubEntry.url}/cli/sessions/${encodeURIComponent(this.sessionId)}`,
                 {
                     headers: buildHubRequestHeaders({
                         Authorization: `Bearer ${this.token}`,
@@ -1010,7 +1022,7 @@ if (isReconnect) {
     async readRewindMetadata(): Promise<{ metadata: Metadata; version: number } | null> {
         if (this.state !== 'active') return null
         try {
-            const response = await axios.get(`${configuration.apiUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}`, {
+            const response = await axios.get(`${this.hubEntry.url}/cli/sessions/${encodeURIComponent(this.sessionId)}`, {
                 headers: buildHubRequestHeaders({ Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' }),
                 timeout: 15_000
             })
@@ -1048,7 +1060,7 @@ if (isReconnect) {
                 if (this.pendingRewindBackfill && this.rewindBackfillPaused()) return
                 attemptedEpoch = cursorEpoch
                 const response = await axios.get(
-                    `${configuration.apiUrl}/cli/sessions/${encodeURIComponent(this.sessionId)}/messages`,
+                    `${this.hubEntry.url}/cli/sessions/${encodeURIComponent(this.sessionId)}/messages`,
                     {
                         params: { afterSeq: cursor, limit },
                         headers: buildHubRequestHeaders({
@@ -1205,7 +1217,7 @@ if (isReconnect) {
         }
 
         this.emitOrQueue(() => {
-            this.socket.emit('message', {
+            this.outbox.sendMessage({
                 sid: this.sessionId,
                 message: content,
                 ...(createdAt !== undefined ? { createdAt } : {})
@@ -1241,12 +1253,12 @@ if (isReconnect) {
         }
 
         this.emitOrQueue(() => {
-            this.socket.emit('message', {
+            this.outbox.sendMessage({
                 sid: this.sessionId,
                 message: content,
                 localId
             })
-            if (localId) this.socket.emit('messages-consumed', { sid: this.sessionId, localIds: [localId] })
+            if (localId) this.outbox.sendMessagesConsumed({ sid: this.sessionId, localIds: [localId] })
         })
         this.notifyUserActivity()
     }
@@ -1271,13 +1283,13 @@ if (isReconnect) {
             }
         }
         this.emitOrQueue(() => {
-            this.socket.emit('message', {
+            this.outbox.sendMessage({
                 sid: this.sessionId,
                 message: content,
                 localId,
                 ...(options?.legacyGeneratedImageId ? { legacyGeneratedImageId: options.legacyGeneratedImageId } : {})
             })
-            if (localId) this.socket.emit('messages-consumed', { sid: this.sessionId, localIds: [localId] })
+            if (localId) this.outbox.sendMessagesConsumed({ sid: this.sessionId, localIds: [localId] })
         })
     }
 
@@ -1332,7 +1344,7 @@ if (isReconnect) {
         }
 
         this.emitOrQueue(() => {
-            this.socket.emit('message', {
+            this.outbox.sendMessage({
                 sid: this.sessionId,
                 message: content,
                 ...(options?.localId ? { localId: options.localId } : {})
@@ -1531,7 +1543,7 @@ if (isReconnect) {
             this.pendingConsumptionReceipts.set(claimId, { promise, wake })
             return promise
         }
-        this.emitOrQueue(() => this.socket.emit('messages-consumed', payload))
+        this.emitOrQueue(() => this.outbox.sendMessagesConsumed(payload))
     }
 
     /** Persist the durable pre-dispatch/restore state with a hub ACK. */
@@ -1932,6 +1944,7 @@ if (isReconnect) {
         this.latestKeepAlive = null
         this.rpcHandlerManager.onSocketDisconnect()
         this.terminalManager.closeAll()
+        this.hubEntry.close()
         this.socket.disconnect()
     }
 }

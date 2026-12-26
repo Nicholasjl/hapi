@@ -50,6 +50,32 @@ it('does not rebroadcast stored messages and retains repeated consumption acknow
     store.close()
 })
 
+it('stores a message the CLI repeats after a failover only once', () => {
+    const store = new Store(':memory:')
+    const session = store.sessions.getOrCreateSession('outbox-replay', {}, null, 'default')
+    const socket = new FakeSocket()
+    registerSessionHandlers(socket as unknown as CliSocketWithData, {
+        store, resolveSessionAccess: () => ({ ok: true, value: session }), emitAccessError() {}, onWebappEvent() {}
+    })
+    const acknowledge = mock(() => {})
+    const send = (n: number, id = '5f0c3c52-7a53-4c0e-9d43-0d1f7f1f7c11') => socket.trigger('message', {
+        sid: session.id,
+        message: { role: 'agent', content: { type: AGENT_MESSAGE_PAYLOAD_TYPE, data: { type: 'message', message: `out-${n}` } } },
+        outbox: { id, n }
+    }, acknowledge)
+    send(1)
+    send(2)
+    send(1)
+    send(2)
+    send(3)
+    expect(store.messages.getAllMessages(session.id)).toHaveLength(3)
+    expect(acknowledge).toHaveBeenCalledTimes(5)
+
+    // Another process on the same session counts from one again.
+    send(1, '0b8f4c0e-52c1-4b8e-8f0a-6f0f1d3f2a22')
+    expect(store.messages.getAllMessages(session.id)).toHaveLength(4)
+    store.close()
+})
 describe('a locally handled command does not answer the agent (#1717)', () => {
     function harness() {
         const store = new Store(':memory:')

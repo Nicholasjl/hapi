@@ -486,6 +486,10 @@ export class SyncEngine {
         private readonly io: Server,
         rpcRegistry: RpcRegistry,
         sseManager: SSEManager,
+        /** Resolves once earlier writes survive the loss of this hub. Absent for a single hub. */
+        confirmWrites?: () => Promise<void>,
+        /** The caller awaits {@link load} before using the engine. */
+        deferLoading = false
     ) {
         this.eventPublisher = new EventPublisher(sseManager, (event) => this.resolveNamespace(event))
         this.sessionCache = new SessionCache(store, this.eventPublisher, {
@@ -527,16 +531,34 @@ export class SyncEngine {
                 if (!dataDir) return false
                 const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
                 return settings.translateInputByDefault === true
-            }
+            },
+            confirmWrites
         )
         this.titleSuggestionService = createTitleSuggestionService(store)
         this.automaticTitleSuggestionService = new AutomaticTitleSuggestionService(
             this.sessionCache,
             this.titleSuggestionService
         )
-        this.rpcGateway = new RpcGateway(io, rpcRegistry)
+        this.rpcGateway = new RpcGateway(io, rpcRegistry, confirmWrites)
         this.sessionCache.closeTurnsLeftOpen()
-        this.reloadAll()
+        if (deferLoading) return
+        this.sessionCache.reloadAll()
+        this.finishLoading()
+    }
+
+    /**
+     * Load the stored sessions without blocking the process. A cluster primary
+     * must keep renewing its lease meanwhile.
+     */
+    async load(): Promise<void> {
+        await this.sessionCache.reloadAllInBatches()
+        this.finishLoading()
+    }
+
+    private finishLoading(): void {
+        this.machineCache.reloadAll()
+        this.reconcilePendingClaudeRewinds()
+        this.queuePersistedActiveCursorAutoBridgeReconcile()
         this.inactivityTimer = setInterval(() => this.expireInactive(), 5_000)
         // Hub start: undelivered opt-in wakes survive process restart as eligible
         // SQLite rows — requeue after caches are warm.
@@ -3064,9 +3086,10 @@ export class SyncEngine {
         this.sessionCache.reconcileKeepaliveIdle()
         // Piggybacked on the inactivity tick; not a logical part of expireInactive
         // but shares its 5s cadence (avoids a second timer).
-        const held = new Set(this.historyActionsInFlight)
-        for (const session of this.sessionCache.getSessions()) if (this.openCodeRewindPending(session.id)) held.add(session.id)
-        this.messageService.releaseMatureScheduledMessages(Date.now(), held)
+        this.messageService.releaseMatureScheduledMessages(
+            Date.now(),
+            (sessionId) => this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)
+        )
         void this.reconcileOpenCodeClears()
         this.reconcileDerivedToolWork()
     }
@@ -3135,13 +3158,6 @@ export class SyncEngine {
             }
             await this.clearOpenCodeSession(session.id, session.namespace).catch(() => {})
         }
-    }
-
-    private reloadAll(): void {
-        this.sessionCache.reloadAll()
-        this.machineCache.reloadAll()
-        this.reconcilePendingClaudeRewinds()
-        this.queuePersistedActiveCursorAutoBridgeReconcile()
     }
 
     /**

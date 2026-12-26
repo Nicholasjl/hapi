@@ -1,4 +1,6 @@
-import { createConfiguration, type ConfigSource } from './configuration'
+import { createConfiguration, resolveStoragePaths, type ConfigSource } from './configuration'
+import { loadHaConfig } from './ha/config'
+import { HaNode } from './ha/haNode'
 import { Store } from './store'
 import { SyncEngine, type SyncEvent } from './sync/syncEngine'
 import { NotificationHub } from './notifications/notificationHub'
@@ -111,8 +113,32 @@ export interface StartHubOptions {
     args?: string[]
 }
 
+/** Restarted by the service manager, the process rejoins its cluster as a standby. */
+const DEMOTED_EXIT_CODE = 75
+
+/** Null for a single hub. Otherwise resolves once this node is the primary. */
+async function joinCluster(): Promise<HaNode | null> {
+    const { dataDir, dbPath } = resolveStoragePaths()
+    const config = loadHaConfig(dataDir)
+    if (!config) return null
+    const node = HaNode.start({
+        config,
+        dataDir,
+        dbPath,
+        openStore: (path) => new Store(path, { replication: true }),
+        onDemoted: () => process.exit(DEMOTED_EXIT_CODE)
+    })
+    console.log(`[HA] Node ${config.nodeId} is following cluster ${config.clusterId}`)
+    await node.waitUntilPrimary()
+    return node
+}
+
 export async function startHub(options: StartHubOptions = {}): Promise<HubInstance> {
     console.log('HAPI Hub starting...')
+
+    // Before any setting is read: a standby receives them from the primary.
+    const haNode = await joinCluster()
+    const confirmWrites = haNode ? () => haNode.confirm() : undefined
 
     let syncEngine: SyncEngine | null = null
     let happyBot: HappyBot | null = null
@@ -191,7 +217,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     // drift surfaces on its own rather than only at the next settings visit.
     stopGithubCredentialRecheck = startGithubCredentialRecheckTimer(config.dataDir)
 
-    const store = new Store(config.dbPath)
+    const store = haNode?.store ?? new Store(config.dbPath)
     const hubId = await getOrCreateHubId()
     const jwtSecret = await getOrCreateJwtSecret()
     const vapidKeys = await getOrCreateVapidKeys(config.dataDir)
@@ -205,6 +231,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         store,
         jwtSecret,
         corsOrigins,
+        cluster: haNode ? { id: haNode.clusterId, term: haNode.term, confirmWrites: () => haNode.confirm() } : undefined,
         getSession: (sessionId) => {
             if (syncEngine) {
                 return syncEngine.getSession(sessionId) ?? null
@@ -227,7 +254,15 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         onMaintenanceTurn: (sessionId) => syncEngine?.markMaintenanceTurn(sessionId)
     })
 
-    syncEngine = new SyncEngine(store, socketServer.io, socketServer.rpcRegistry, sseManager)
+    syncEngine = new SyncEngine(
+        store,
+        socketServer.io,
+        socketServer.rpcRegistry,
+        sseManager,
+        confirmWrites,
+        haNode !== null
+    )
+    if (haNode) await syncEngine.load()
     // Accountable principal for A2A work-graph notify ingest (P3).
     syncEngine.setHubOwnerUserId(await getOrCreateOwnerId())
     // #1717: hubs upgraded mid-flight would otherwise show no blocked chrome
@@ -334,7 +369,10 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
         corsOrigins,
         relayMode: relayFlag.enabled,
         officialWebUrl,
-        hubId
+        hubId,
+        confirmWrites,
+        clusterTerm: haNode?.term,
+        describeCluster: haNode ? () => haNode.describeCluster() : undefined
     })
 
     // Start the bot if configured
@@ -436,15 +474,22 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubInstan
     console.log('')
     console.log('HAPI Hub is ready!')
 
+    const stopServices = async () => {
+        stopGithubCredentialRecheck?.()
+        await tunnelManager?.stop()
+        await happyBot?.stop()
+        notificationHub?.stop()
+        syncEngine?.stop()
+        sseManager?.stop()
+        // A cluster member must cut open connections before it stops writing.
+        await webServer?.stop(haNode !== null)
+    }
+    if (haNode) haNode.quiesce = stopServices
+
     return {
         stop: async () => {
-            stopGithubCredentialRecheck?.()
-            await tunnelManager?.stop()
-            await happyBot?.stop()
-            notificationHub?.stop()
-            syncEngine?.stop()
-            sseManager?.stop()
-            webServer?.stop()
+            await stopServices()
+            await haNode?.stop()
         }
     }
 }

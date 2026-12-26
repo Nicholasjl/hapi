@@ -84,6 +84,7 @@ import type {
     QueuedStateResponse,
     ReopenSessionResponse,
     SqliteStorageUsageResponse,
+    HubClusterResponse,
     HubSettingsResponse,
     UpdateHubSettingsRequest,
     UsageQuotasResponse,
@@ -1407,6 +1408,10 @@ export class ApiClient {
             method: 'PATCH',
             body: JSON.stringify({ displayName })
         })
+    }
+
+    async getHubCluster(): Promise<HubClusterResponse> {
+        return await this.request<HubClusterResponse>('/api/hub-cluster')
     }
 
     async getSqliteStorageUsage(): Promise<SqliteStorageUsageResponse> {
