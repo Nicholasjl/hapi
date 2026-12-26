@@ -107,6 +107,52 @@ function coordinator(): Coordinator {
 }
 
 describe('HaNode', () => {
+    it('runs three data nodes and keeps confirmed writes when the primary leaves', async () => {
+        const peersOf: Record<string, HaConfig['peers']> = { a: {}, b: {}, c: {} }
+        const a = start('a', peersOf.a)
+        await a.node.waitUntilPrimary()
+        const b = start('b', peersOf.b)
+        const c = start('c', peersOf.c)
+        const members: Record<string, Member> = { a, b, c }
+        for (const [id, peers] of Object.entries(peersOf)) {
+            for (const [otherId, other] of Object.entries(members)) {
+                if (otherId !== id) peers[otherId] = addressOf(other)
+            }
+        }
+        await untilInSync('b')
+        await untilInSync('c')
+
+        addSession(a, 'on-all-three')
+        await a.node.confirm()
+        expect(sessionTags(b)).toEqual(['on-all-three'])
+        expect(sessionTags(c)).toEqual(['on-all-three'])
+
+        await stop(a)
+        await until(() => [b, c].some((member) => member.node.status().role === 'primary'))
+        const [primary, standby] = b.node.status().role === 'primary' ? [b, c] : [c, b]
+        await untilInSync(standby.node.status().nodeId)
+        addSession(primary, 'after-failover')
+        await primary.node.confirm()
+        expect(sessionTags(standby)).toEqual(['after-failover', 'on-all-three'])
+        expect(standby.node.status().role).toBe('standby')
+    })
+
+    it('stays replicated when one of two standbys is lost', async () => {
+        const a = start('a')
+        await a.node.waitUntilPrimary()
+        const b = start('b', { a: addressOf(a) })
+        const c = start('c', { a: addressOf(a) })
+        await untilInSync('b')
+        await untilInSync('c')
+
+        await stop(c)
+        addSession(a, 'without-c')
+        await a.node.confirm()
+        expect((await coordinator().view()).state!.inSync.sort()).toEqual(['a', 'b'])
+        expect(a.node.status().replicated).toBe(true)
+        expect(sessionTags(b)).toEqual(['without-c'])
+    })
+
     it('reports the primary and the state of each standby', async () => {
         const now = Date.now
         const a = start('a', { b: ['http://127.0.0.1:1'] })
