@@ -158,31 +158,45 @@ describe('HaNode', () => {
         const a = start('a', { b: ['http://127.0.0.1:1'] })
         await a.node.waitUntilPrimary()
         const primary = { id: 'a', name: 'Deck', role: 'primary' }
-        expect(a.node.describeCluster()).toEqual({
+        expect(await a.node.describeCluster()).toEqual({
             autoFailover: true,
-            nodes: [primary, { id: 'b', name: 'b', role: 'standby', state: 'offline', lastSeenAt: null }] as never
+            nodes: [primary, { id: 'b', name: 'b', role: 'standby', state: 'offline', lastSeenAt: null }] as never,
+            votes: { online: 1, total: 1 }
         })
 
         const snapshot = await fetch(`${addressOf(a)[0]}/ha/snapshot`, {
             headers: { authorization: `Bearer ${SECRET}`, 'x-ha-node': 'b' }
         })
         await snapshot.arrayBuffer()
-        expect(a.node.describeCluster().nodes[1]).toMatchObject({ state: 'copying' })
+        expect((await a.node.describeCluster()).nodes[1]).toMatchObject({ state: 'copying' })
 
         const b = start('b', { a: addressOf(a) })
         await untilInSync('b')
-        await until(() => {
-            const standby = a.node.describeCluster().nodes[1]!
+        await until(async () => {
+            const standby = (await a.node.describeCluster()).nodes[1]!
             return standby.role === 'standby' && standby.state === 'synced'
         })
 
         await stop(b)
         try {
             Date.now = () => now() + 20_000
-            expect(a.node.describeCluster().nodes[1]).toMatchObject({ state: 'offline', lastSeenAt: expect.any(Number) })
+            expect((await a.node.describeCluster()).nodes[1]).toMatchObject({ state: 'offline', lastSeenAt: expect.any(Number) })
         } finally {
             Date.now = now
         }
+    })
+
+    it('reports arbiters and how many voting nodes are online', async () => {
+        const a = start('a', { b: ['http://127.0.0.1:1'] }, { nodeNames: { a: 'Deck', c: 'Cloud' } })
+        await a.node.waitUntilPrimary()
+        etcd.otherMembers = { b: false, c: true }
+        const cluster = await a.node.describeCluster()
+        expect(cluster.nodes.map(({ role }) => role)).toEqual(['primary', 'standby', 'arbiter'])
+        expect(cluster.nodes[2]).toEqual({ id: 'c', name: 'Cloud', role: 'arbiter', online: true })
+        expect(cluster.votes).toEqual({ online: 2, total: 3 })
+
+        etcd.unavailable = true
+        expect((await a.node.describeCluster()).votes).toBeNull()
     })
 
     it('only lets the configured node start a new cluster', async () => {

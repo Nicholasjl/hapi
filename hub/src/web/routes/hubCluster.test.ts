@@ -15,8 +15,8 @@ function request(namespace: string, describeCluster?: Parameters<typeof createHu
 
 describe('GET /api/hub-cluster', () => {
     it('returns the cluster, or null for a single hub', async () => {
-        const cluster = { autoFailover: false, nodes: [{ id: 'a', name: 'Deck', role: 'primary' as const }] }
-        expect(await (await request('default', () => cluster)).json()).toEqual({ cluster })
+        const cluster = { autoFailover: false, nodes: [{ id: 'a', name: 'Deck', role: 'primary' as const }], votes: null }
+        expect(await (await request('default', async () => cluster)).json()).toEqual({ cluster })
         expect(await (await request('default')).json()).toEqual({ cluster: null })
     })
 

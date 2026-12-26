@@ -23,6 +23,19 @@ function HubRow(props: { node: HubClusterNode }) {
             />
         )
     }
+    if (node.role === 'arbiter') {
+        return (
+            <SettingsRow
+                label={node.name}
+                description={t('settings.cluster.arbiter')}
+                trailing={(
+                    <Badge variant={node.online ? 'default' : 'warning'}>
+                        {t(node.online ? 'settings.cluster.arbiter.online' : 'settings.cluster.state.offline')}
+                    </Badge>
+                )}
+            />
+        )
+    }
     const lastSeen = node.state === 'offline' && node.lastSeenAt !== null
         ? t('settings.cluster.lastSeen', { time: formatRelativeTime(node.lastSeenAt, t) ?? '' })
         : null
@@ -73,7 +86,10 @@ export function HubClusterSection() {
     return (
         <SettingsSection
             title={t('settings.cluster.section')}
-            description={t(cluster.autoFailover ? 'settings.cluster.autoFailover.on' : 'settings.cluster.autoFailover.off')}
+            description={[
+                t(cluster.autoFailover ? 'settings.cluster.autoFailover.on' : 'settings.cluster.autoFailover.off'),
+                cluster.votes && t('settings.cluster.votes', cluster.votes),
+            ].filter(Boolean).join(' ')}
         >
             {cluster.nodes.map((node) => <HubRow key={node.id} node={node} />)}
         </SettingsSection>

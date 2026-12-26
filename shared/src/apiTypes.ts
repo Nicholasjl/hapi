@@ -1629,6 +1629,8 @@ export type HubClusterNode = {
 } & (
     | { role: 'primary' }
     | { role: 'standby'; state: HubStandbyState; lastSeenAt: number | null }
+    /** Votes on which hub is primary and stores no sessions. */
+    | { role: 'arbiter'; online: boolean }
 )
 
 /** `cluster` is null when the hub runs alone. */
@@ -1637,6 +1639,8 @@ export type HubClusterResponse = {
         /** Whether a synced standby takes over by itself when the primary fails. */
         autoFailover: boolean
         nodes: HubClusterNode[]
+        /** Without a majority online no hub can be primary. Null when the voting nodes cannot be read. */
+        votes: { online: number; total: number } | null
     } | null
 }
 

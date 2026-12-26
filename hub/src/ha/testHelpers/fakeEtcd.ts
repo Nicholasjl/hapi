@@ -13,6 +13,8 @@ export class FakeEtcd {
     private nextLease = 1
     /** Answers with an error while set, as a cluster without quorum does. */
     unavailable = false
+    /** Voting members besides the one that answers, by whether it is connected to them. */
+    otherMembers: Record<string, boolean> = {}
     /** Apply the next transaction, but lose its response. */
     dropNextTransactionResponse = false
 
@@ -20,10 +22,11 @@ export class FakeEtcd {
         hostname: '127.0.0.1',
         port: 0,
         fetch: async (request) => {
-            const body = await request.json()
             if (this.unavailable) return new Response('no leader', { status: 503 })
+            const path = new URL(request.url).pathname
+            if (path === '/metrics') return new Response(this.metrics())
             this.expireLeases()
-            return this.handle(new URL(request.url).pathname, body)
+            return this.handle(path, await request.json())
         }
     })
 
@@ -63,7 +66,17 @@ export class FakeEtcd {
             this.removeLease(body.ID)
             return Response.json({})
         }
+        if (path === '/v3/cluster/member/list') {
+            const others = Object.keys(this.otherMembers).map((name, position) => ({ ID: String(position + 11), name }))
+            return Response.json({ header: { member_id: '10' }, members: [{ ID: '10', name: 'a' }, ...others] })
+        }
         return new Response(null, { status: 404 })
+    }
+
+    private metrics(): string {
+        return Object.values(this.otherMembers)
+            .map((connected, position) => `etcd_network_active_peers{Local="a",Remote="${(position + 11).toString(16)}"} ${connected ? 1 : 0}\n`)
+            .join('')
     }
 
     private transact(body: TransactionBody): boolean {

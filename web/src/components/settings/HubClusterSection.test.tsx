@@ -35,7 +35,9 @@ describe('HubClusterSection', () => {
                     { id: 'a', name: 'Deck', role: 'primary' },
                     { id: 'b', name: 'Nick', role: 'standby', state: 'synced', lastSeenAt: Date.now() },
                     { id: 'c', name: 'Spare', role: 'standby', state: 'offline', lastSeenAt: Date.now() - 180_000 },
+                    { id: 'd', name: 'Cloud', role: 'arbiter', online: true },
                 ],
+                votes: { online: 3, total: 4 },
             },
         })
         renderSection()
@@ -45,7 +47,8 @@ describe('HubClusterSection', () => {
         expect(screen.getByText('Synced')).toBeTruthy()
         expect(screen.getByText('Offline')).toBeTruthy()
         expect(screen.getByText(/Standby · last seen 3/)).toBeTruthy()
-        expect(screen.getByText(/Automatic failover is off/)).toBeTruthy()
+        expect(screen.getByText('Arbiter, votes only and stores no sessions')).toBeTruthy()
+        expect(screen.getByText(/Automatic failover is off.*Voting nodes online: 3\/4/)).toBeTruthy()
     })
 
     it('says when the hub runs alone', async () => {

@@ -391,7 +391,7 @@ export function createWebApp(options: {
     hubId?: string
     confirmWrites?: () => Promise<void>
     clusterTerm?: number
-    describeCluster?: () => HubClusterResponse['cluster']
+    describeCluster?: () => Promise<HubClusterResponse['cluster']>
 }): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
 
@@ -715,7 +715,7 @@ export async function startWebServer(options: {
     hubId?: string
     confirmWrites?: () => Promise<void>
     clusterTerm?: number
-    describeCluster?: () => HubClusterResponse['cluster']
+    describeCluster?: () => Promise<HubClusterResponse['cluster']>
 }): Promise<BunServer<WebSocketData>> {
     const isCompiled = isBunCompiled()
     const embeddedAssetMap = isCompiled ? await loadEmbeddedAssetMap() : null

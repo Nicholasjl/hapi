@@ -63,6 +63,7 @@ type PrimaryRole = {
  */
 export class HaNode {
     private readonly config: HaConfig
+    private readonly etcd: EtcdClient
     private readonly coordinator: Coordinator
     private readonly tls: HaTlsMaterial | undefined
     private readonly stopping = new AbortController()
@@ -82,8 +83,8 @@ export class HaNode {
     private constructor(private readonly options: HaNodeOptions, public store: Store) {
         this.config = options.config
         this.tls = readTlsMaterial(options.config.tls)
-        const etcd = new EtcdClient(options.config.etcdEndpoints, options.config.leaseTtlMs / 5, this.tls)
-        this.coordinator = new Coordinator(etcd, options.config.clusterId, options.config.nodeId)
+        this.etcd = new EtcdClient(options.config.etcdEndpoints, options.config.leaseTtlMs / 5, this.tls)
+        this.coordinator = new Coordinator(this.etcd, options.config.clusterId, options.config.nodeId)
         this.healthy = this.log.logId !== null
     }
 
@@ -130,18 +131,25 @@ export class HaNode {
     }
 
     /** The cluster as users see it. Only the primary serves users, so only it can answer. */
-    describeCluster(): NonNullable<HubClusterResponse['cluster']> {
+    async describeCluster(): Promise<NonNullable<HubClusterResponse['cluster']>> {
         const { nodeId, nodeNames, peers, autoFailover } = this.config
-        const { replication } = this.primary!
+        const voters = await this.etcd.members().catch(() => null)
+        if (!this.primary) throw new LeadershipLostError('This hub is not the primary')
+        const { replication } = this.primary
         const standbys = Object.keys(peers).map((id): HubClusterNode => ({
             id,
             name: nodeNames[id] ?? id,
             role: 'standby',
             ...replication.standbyStatus(id)
         }))
+        // A data node runs its etcd member under its own node id.
+        const arbiters = (voters ?? [])
+            .filter(({ name }) => name !== nodeId && !(name in peers))
+            .map(({ name, online }): HubClusterNode => ({ id: name, name: nodeNames[name] ?? name, role: 'arbiter', online }))
         return {
             autoFailover,
-            nodes: [{ id: nodeId, name: nodeNames[nodeId] ?? nodeId, role: 'primary' }, ...standbys]
+            nodes: [{ id: nodeId, name: nodeNames[nodeId] ?? nodeId, role: 'primary' }, ...standbys, ...arbiters],
+            votes: voters && { online: voters.filter(({ online }) => online).length, total: voters.length }
         }
     }
 

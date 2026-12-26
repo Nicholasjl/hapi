@@ -8,7 +8,14 @@ export type EtcdCompare =
 
 export type EtcdPut = { key: string; value: string; leaseId?: string }
 
+export type EtcdMember = { name: string; online: boolean }
+
 type RangeResponse = { kvs?: Array<{ value?: string; mod_revision: string }> }
+
+type MemberListResponse = {
+    header: { member_id: string }
+    members: Array<{ ID: string; name?: string }>
+}
 
 const encode = (text: string) => Buffer.from(text, 'utf8').toString('base64')
 const decode = (base64: string | undefined) => Buffer.from(base64 ?? '', 'base64').toString('utf8')
@@ -56,23 +63,51 @@ export class EtcdClient {
         await this.post('/v3/lease/revoke', { ID: leaseId })
     }
 
+    /** Every voting member, and whether the first reachable endpoint is connected to it. */
+    async members(): Promise<EtcdMember[]> {
+        return await this.fromAnyEndpoint(async (endpoint) => {
+            const [list, metrics] = await Promise.all([
+                this.request(endpoint, '/v3/cluster/member/list', {}).then((response) => response.json()) as Promise<MemberListResponse>,
+                this.request(endpoint, '/metrics').then((response) => response.text())
+            ])
+            const connected = new Set(
+                [...metrics.matchAll(/^etcd_network_active_peers\{.*Remote="([0-9a-f]+)".*\} [1-9]/gm)].map((match) => match[1])
+            )
+            return list.members.map((member) => ({
+                name: member.name ?? '',
+                online: member.ID === list.header.member_id || connected.has(BigInt(member.ID).toString(16))
+            }))
+        })
+    }
+
     private async post<T>(path: string, body: unknown): Promise<T> {
+        return await this.fromAnyEndpoint(async (endpoint) => await (await this.request(endpoint, path, body)).json() as T)
+    }
+
+    private async fromAnyEndpoint<T>(read: (endpoint: string) => Promise<T>): Promise<T> {
         let lastError: unknown
         for (const endpoint of this.endpoints) {
             try {
-                const response = await fetch(new URL(path, endpoint), {
-                    method: 'POST',
-                    headers: { 'content-type': 'application/json' },
-                    body: JSON.stringify(body),
-                    signal: AbortSignal.timeout(this.requestTimeoutMs),
-                    ...(this.tls ? { tls: this.tls } : {})
-                })
-                if (!response.ok) throw new Error(`etcd ${path} returned ${response.status}: ${await response.text()}`)
-                return await response.json() as T
+                return await read(endpoint)
             } catch (error) {
                 lastError = error
             }
         }
         throw lastError
+    }
+
+    /** POST when there is a body, GET otherwise. */
+    private async request(endpoint: string, path: string, body?: unknown): Promise<Response> {
+        const response = await fetch(new URL(path, endpoint), {
+            ...(body === undefined ? {} : {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(body)
+            }),
+            signal: AbortSignal.timeout(this.requestTimeoutMs),
+            ...(this.tls ? { tls: this.tls } : {})
+        })
+        if (!response.ok) throw new Error(`etcd ${path} returned ${response.status}: ${await response.text()}`)
+        return response
     }
 }
