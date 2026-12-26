@@ -71,11 +71,16 @@ const QUICK_LIVENESS_TIMEOUT_MS = 1_000
 const QUICK_GENERATION_TIMEOUT_MS = 2_000
 
 /**
- * Cheaper check before using a record's port. It takes at most 3 s, because
+ * Cheaper check before using a record's port, which another process may have
+ * taken over once the runner exited. It takes at most 3 s, because
  * session startup has a deadline that slow Windows process queries could exceed.
- * A record that cannot be checked in time is not reported as stale.
+ * If ownership is unknown, the process must at least be confirmed alive, so
+ * sessions can still reach a runner of an older version.
  */
-export function isRunnerRecordStale(record: RunnerOwnerRecord): boolean {
-    return probeProcessLiveness(record.pid, QUICK_LIVENESS_TIMEOUT_MS) === 'exited'
-        || compareGeneration(record, QUICK_GENERATION_TIMEOUT_MS) === 'stale'
+export function canUseRunnerPort(record: RunnerOwnerRecord): boolean {
+    const liveness = probeProcessLiveness(record.pid, QUICK_LIVENESS_TIMEOUT_MS)
+    if (liveness === 'exited') return false
+
+    const ownership = compareGeneration(record, QUICK_GENERATION_TIMEOUT_MS)
+    return ownership === 'owner' || (ownership === 'unknown' && liveness === 'alive')
 }

@@ -16,7 +16,7 @@ vi.mock('@/utils/process', () => ({
     probeProcessLiveness: mocks.liveness,
 }))
 
-import { classifyRunnerOwnership, isRunnerRecordStale } from './runnerOwnership'
+import { canUseRunnerPort, classifyRunnerOwnership } from './runnerOwnership'
 
 const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
 const PID = 424242
@@ -83,7 +83,7 @@ describe.each([
     })
 })
 
-describe('isRunnerRecordStale', () => {
+describe('canUseRunnerPort', () => {
     beforeEach(() => {
         Object.defineProperty(process, 'platform', { ...originalPlatform, value: 'win32' })
         mocks.identity.mockReset()
@@ -96,24 +96,26 @@ describe('isRunnerRecordStale', () => {
     })
 
     it.each([
-        ['alive', 'marker', false],
-        ['alive', 'other', true],
-        ['alive', null, false],
-        ['unknown', 'marker', false],
+        ['alive', 'marker', true],
+        ['alive', 'other', false],
+        ['alive', null, true],
+        ['unknown', 'marker', true],
+        ['unknown', 'other', false],
         ['unknown', null, false],
-    ] as const)('with %s liveness and generation %s reports stale: %s', (liveness, generation, stale) => {
+    ] as const)('with %s liveness and generation %s returns %s', (liveness, generation, usable) => {
         mocks.liveness.mockReturnValue(liveness)
         mocks.startMarker.mockReturnValue(generation)
-        expect(isRunnerRecordStale({ pid: PID, processGeneration: 'marker' })).toBe(stale)
+        expect(canUseRunnerPort({ pid: PID, processGeneration: 'marker' })).toBe(usable)
         expect(mocks.liveness.mock.calls).toEqual([[PID, 1_000]])
         expect(mocks.startMarker.mock.calls).toEqual([[PID, 2_000]])
         expect(mocks.identity).not.toHaveBeenCalled()
     })
 
-    it('reports a confirmed exit even when the generation cannot be read', () => {
+    it('rejects a confirmed exit without reading the generation', () => {
         mocks.liveness.mockReturnValue('exited')
-        mocks.startMarker.mockReturnValue(null)
-        expect(isRunnerRecordStale({ pid: PID, processGeneration: 'marker' })).toBe(true)
+        mocks.startMarker.mockClear()
+        expect(canUseRunnerPort({ pid: PID, processGeneration: 'marker' })).toBe(false)
+        expect(mocks.startMarker).not.toHaveBeenCalled()
     })
 })
 

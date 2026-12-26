@@ -13,7 +13,7 @@ import { isBunCompiled, projectPath } from '@/projectPath';
 import { isProcessAlive, killProcess } from '@/utils/process';
 import { configuration } from '@/configuration';
 import { hashRunnerCliApiToken, hashRunnerExtraHeaders, isRunnerStateCompatibleWithIdentity } from './runnerIdentity';
-import { classifyRunnerOwnership, isRunnerRecordStale } from './runnerOwnership';
+import { canUseRunnerPort, classifyRunnerOwnership } from './runnerOwnership';
 
 export function getInstalledCliMtimeMs(): number | undefined {
   if (isBunCompiled()) {
@@ -46,10 +46,9 @@ async function runnerPost(path: string, body?: any): Promise<{ error?: string } 
     };
   }
 
-  // The saved port may now belong to another HAPI_HOME's runner. Unknown
-  // ownership is allowed so sessions can still reach a runner of an older version.
-  if (isRunnerRecordStale(state)) {
-    const errorMessage = 'Runner is not running, file is stale';
+  // The saved port may now belong to another HAPI_HOME's runner.
+  if (!canUseRunnerPort(state)) {
+    const errorMessage = 'Runner is not running or could not be verified';
     logger.debug(`[CONTROL CLIENT] ${errorMessage}`);
     return {
       error: errorMessage
@@ -279,7 +278,8 @@ export async function cleanupRunnerState(): Promise<void> {
   }
 }
 
-export async function stopRunner() {
+/** Returns `unverified` if a recorded process was left alone because it may not be this runner. */
+export async function stopRunner(): Promise<'unverified' | void> {
   try {
     const state = await readRunnerState();
     if (!state) {
@@ -294,7 +294,7 @@ export async function stopRunner() {
     const ownership = classifyRunnerOwnership(state);
     if (ownership !== 'owner') {
       logger.debug(`Not stopping PID ${state.pid}: ownership is ${ownership}`);
-      return;
+      return ownership === 'unknown' ? 'unverified' : undefined;
     }
 
     logger.debug(`Stopping runner with PID ${state.pid}`);

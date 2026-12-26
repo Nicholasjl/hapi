@@ -185,7 +185,10 @@ export const runnerCommand: CommandDefinition = {
         }
 
         if (runnerSubcommand === 'stop') {
-            await stopRunner()
+            if (await stopRunner() === 'unverified') {
+                console.error('Runner not stopped: could not verify that the recorded process is this runner. If it is running, stop it through its supervisor.')
+                process.exit(1)
+            }
             process.exit(0)
         }
 

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { readRunnerStateMock, isProcessAliveMock, ownershipMock, killProcessMock, clearRunnerStateMock, recordStaleMock } = vi.hoisted(() => ({
+const { readRunnerStateMock, isProcessAliveMock, ownershipMock, killProcessMock, clearRunnerStateMock, canUsePortMock } = vi.hoisted(() => ({
     clearRunnerStateMock: vi.fn(),
-    recordStaleMock: vi.fn(() => false),
+    canUsePortMock: vi.fn(() => true),
     readRunnerStateMock: vi.fn(),
     isProcessAliveMock: vi.fn(),
     ownershipMock: vi.fn(),
@@ -22,7 +22,7 @@ vi.mock('@/utils/process', () => ({
 
 vi.mock('./runnerOwnership', () => ({
     classifyRunnerOwnership: ownershipMock,
-    isRunnerRecordStale: recordStaleMock,
+    canUseRunnerPort: canUsePortMock,
 }))
 
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn() } }))
@@ -69,11 +69,11 @@ describe('runner control client ownership', () => {
     })
 
     it.each([
-        [false, ['session']],
-        [true, []],
-    ])('does not use the saved port of a stale record (stale: %s)', async (stale, sessions) => {
+        [true, ['session']],
+        [false, []],
+    ])('sends a request only if the saved port may be used (%s)', async (usable, sessions) => {
         readRunnerStateMock.mockResolvedValue({ pid: 42, httpPort: 3210 })
-        recordStaleMock.mockReturnValueOnce(stale)
+        canUsePortMock.mockReturnValueOnce(usable)
         vi.stubGlobal('fetch', vi.fn(async () => Response.json({ children: ['session'] })))
 
         await expect(listRunnerSessions()).resolves.toEqual(sessions)
@@ -120,12 +120,15 @@ describe('stopRunner ownership gate', () => {
         expect(killProcessMock).toHaveBeenCalledWith(42, true)
     })
 
-    it.each(['stale', 'unknown'] as const)(
+    it.each([
+        ['stale', undefined],
+        ['unknown', 'unverified'],
+    ] as const)(
         'sends neither the http stop nor a signal when ownership is %s',
-        async (ownership) => {
+        async (ownership, result) => {
             ownershipMock.mockReturnValue(ownership)
 
-            await stopRunner()
+            await expect(stopRunner()).resolves.toBe(result)
 
             expect(globalThis.fetch).not.toHaveBeenCalled()
             expect(killProcessMock).not.toHaveBeenCalled()

@@ -73,7 +73,7 @@ This stops the runner, not its detached agent sessions. Use `stop-session`
 to stop an individual session, or `doctor clean` for broader process cleanup.
 
 Control Flow:
-1. `stopRunner()` in `controlClient.ts` reads runner.state.json and verifies the PID still belongs to a HAPI runner before contacting or signaling it
+1. `stopRunner()` in `controlClient.ts` reads runner.state.json and verifies the PID still belongs to a HAPI runner before contacting or signaling it. If that cannot be verified, the command leaves the process alone and exits with status 1
 2. Attempts graceful shutdown via HTTP POST to `/stop`
 3. Runner receives request, triggers shutdown with source `hapi-cli`
 4. `cleanupAndShutdown()` executes:

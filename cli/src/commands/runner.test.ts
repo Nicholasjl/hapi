@@ -17,7 +17,7 @@ const {
     checkIfRunnerRunningMock: vi.fn(),
     readRunnerStateMock: vi.fn(async (): Promise<{ pid: number; startTime: string } | null> => null),
     listRunnerSessionsMock: vi.fn(async () => []),
-    stopRunnerMock: vi.fn(async () => {}),
+    stopRunnerMock: vi.fn(async (): Promise<'unverified' | void> => {}),
     stopRunnerSessionMock: vi.fn(async (_sessionId: string): Promise<'stopped' | 'already_gone' | 'still_alive'> => 'stopped'),
     spawnHappyCLIMock: vi.fn((): { unref: () => void; pid?: number; exitCode?: number | null } => ({ unref: vi.fn() })),
     startRunnerMock: vi.fn(async () => {}),
@@ -158,6 +158,25 @@ describe('runnerCommand start without verifiable ownership', () => {
         } finally {
             readRunnerStateMock.mockResolvedValue(null)
             vi.useRealTimers()
+            vi.restoreAllMocks()
+        }
+    })
+})
+
+describe('runnerCommand stop-session', () => {
+    it.each([
+        [undefined, 'process.exit:0'],
+        ['unverified', 'process.exit:1'],
+    ] as const)('runner stop with result %s ends with %s', async (result, expected) => {
+        vi.spyOn(console, 'error').mockImplementation(() => {})
+        vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+            throw new Error(`process.exit:${code ?? 'undefined'}`)
+        }) as never)
+        stopRunnerMock.mockResolvedValueOnce(result)
+
+        try {
+            await expect(runnerCommand.run(createContext(['stop']))).rejects.toThrow(expected)
+        } finally {
             vi.restoreAllMocks()
         }
     })
