@@ -22,6 +22,8 @@ const decode = (base64: string | undefined) => Buffer.from(base64 ?? '', 'base64
 
 /** The few etcd v3 calls a hub needs, over etcd's JSON gateway. */
 export class EtcdClient {
+    private current = 0
+
     constructor(
         private readonly endpoints: string[],
         private readonly requestTimeoutMs: number,
@@ -86,9 +88,14 @@ export class EtcdClient {
 
     private async fromAnyEndpoint<T>(read: (endpoint: string) => Promise<T>): Promise<T> {
         let lastError: unknown
-        for (const endpoint of this.endpoints) {
+        // Start with the member that answered last. One that lost the etcd leader stays reachable but only times out.
+        const first = this.current
+        for (let offset = 0; offset < this.endpoints.length; offset += 1) {
+            const position = (first + offset) % this.endpoints.length
             try {
-                return await read(endpoint)
+                const result = await read(this.endpoints[position]!)
+                this.current = position
+                return result
             } catch (error) {
                 lastError = error
             }
