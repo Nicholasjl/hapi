@@ -33,6 +33,9 @@ export function loadGatewayConfig(dataDir: string): GatewayConfig {
 
 type Route = { url: URL; term: number }
 
+/** `timeout` says nothing about the hub: it may be busy or its link may be full. */
+type ProbeResult = Route | 'timeout' | null
+
 const UNAVAILABLE_BODY = JSON.stringify({ error: 'No primary hub is available', code: 'no_primary' })
 const UNAVAILABLE_RESPONSE = [
     'HTTP/1.1 503 Service Unavailable',
@@ -51,6 +54,9 @@ const UNAVAILABLE_RESPONSE = [
  *
  * Only a primary serves `/health` with a `clusterTerm`. The highest term wins,
  * and when it rises every open connection to the replaced hub is cut.
+ *
+ * A primary that is slow to answer keeps its route. This is safe because hubs
+ * without the lease refuse to serve, whatever the gateway sends them.
  */
 export class HubGateway {
     private readonly tls: HaTlsMaterial | undefined
@@ -94,8 +100,10 @@ export class HubGateway {
     }
 
     private async refreshRoute(): Promise<void> {
-        const routes = (await Promise.all(this.config.upstreams.map((url) => this.probe(new URL(url)))))
-            .filter((route) => route !== null)
+        const results = await Promise.all(this.config.upstreams.map((url) => this.probe(new URL(url))))
+        const routes = results.filter((result) => result !== null && result !== 'timeout')
+        const current = this.config.upstreams.findIndex((url) => new URL(url).href === this.route?.url.href)
+        if (routes.length === 0 && results[current] === 'timeout') return
         // Stable sort: among paths to the same primary the configured order decides.
         const best = routes.sort((left, right) => right.term - left.term)[0] ?? null
         if (best && best.term < this.highestTerm) {
@@ -113,7 +121,7 @@ export class HubGateway {
         this.route = best
     }
 
-    private async probe(url: URL): Promise<Route | null> {
+    private async probe(url: URL): Promise<ProbeResult> {
         try {
             const response = await fetch(new URL('/health', url), {
                 signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
@@ -121,8 +129,8 @@ export class HubGateway {
             })
             const health = await response.json() as { clusterTerm?: unknown }
             return typeof health.clusterTerm === 'number' ? { url, term: health.clusterTerm } : null
-        } catch {
-            return null
+        } catch (error) {
+            return error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : null
         }
     }
 

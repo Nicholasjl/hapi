@@ -2,20 +2,23 @@ import type { Server } from 'bun'
 import { afterEach, describe, expect, it } from 'bun:test'
 import { HubGateway } from './gateway'
 
-type FakeHub = { term: number | null; name: string; server: Server<undefined> }
+type FakeHub = { term: number | null; name: string; healthDelayMs: number; server: Server<undefined> }
 
 const hubs: FakeHub[] = []
 let gateway: HubGateway | null = null
 
 function startHub(name: string, term: number | null): FakeHub {
-    const hub = { name, term } as FakeHub
+    const hub = { name, term, healthDelayMs: 0 } as FakeHub
     hub.server = Bun.serve({
         hostname: '127.0.0.1',
         port: 0,
         idleTimeout: 0,
-        fetch(request, server) {
+        async fetch(request, server) {
             const { pathname } = new URL(request.url)
-            if (pathname === '/health') return Response.json(hub.term === null ? {} : { clusterTerm: hub.term })
+            if (pathname === '/health') {
+                await Bun.sleep(hub.healthDelayMs)
+                return Response.json(hub.term === null ? {} : { clusterTerm: hub.term })
+            }
             if (pathname === '/socket') return server.upgrade(request) ? undefined : new Response(null, { status: 400 })
             if (pathname === '/events') {
                 return new Response(new ReadableStream({
@@ -41,7 +44,7 @@ async function startGateway(): Promise<string> {
 
 async function untilServedBy(url: string, name: string): Promise<void> {
     const deadline = Date.now() + 5_000
-    while (await fetch(url).then((response) => response.text(), () => null) !== name) {
+    while (await fetch(url, { keepalive: false }).then((response) => response.text(), () => null) !== name) {
         if (Date.now() > deadline) throw new Error(`${name} never served the gateway`)
         await Bun.sleep(50)
     }
@@ -92,5 +95,30 @@ describe('HubGateway', () => {
         const response = await fetch(url, { keepalive: false })
         expect(response.status).toBe(503)
         expect(await response.json()).toMatchObject({ code: 'no_primary' })
+    })
+
+    it('keeps serving through a primary that is too busy to answer the probe', async () => {
+        const primary = startHub('primary', 1)
+        const url = await startGateway()
+        primary.healthDelayMs = 3_000
+        await Bun.sleep(3_500)
+        expect(await (await fetch(url, { keepalive: false })).text()).toBe('primary')
+    })
+
+    it('leaves a path that hangs for another one that answers', async () => {
+        const first = startHub('first path', 1)
+        startHub('second path', 1)
+        const url = await startGateway()
+        expect(await (await fetch(url, { keepalive: false })).text()).toBe('first path')
+        first.healthDelayMs = 3_000
+        await untilServedBy(url, 'second path')
+    })
+
+    it('answers 503 once the primary refuses connections', async () => {
+        const primary = startHub('primary', 1)
+        const url = await startGateway()
+        await primary.server.stop(true)
+        await Bun.sleep(1_300)
+        expect((await fetch(url, { keepalive: false })).status).toBe(503)
     })
 })
