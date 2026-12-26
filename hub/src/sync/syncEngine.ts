@@ -3082,9 +3082,10 @@ export class SyncEngine {
         this.sessionCache.reconcileKeepaliveIdle()
         // Piggybacked on the inactivity tick; not a logical part of expireInactive
         // but shares its 5s cadence (avoids a second timer).
-        const held = new Set(this.historyActionsInFlight)
-        for (const session of this.sessionCache.getSessions()) if (this.openCodeRewindPending(session.id)) held.add(session.id)
-        this.messageService.releaseMatureScheduledMessages(Date.now(), held)
+        this.messageService.releaseMatureScheduledMessages(
+            Date.now(),
+            (sessionId) => this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)
+        )
         void this.reconcileOpenCodeClears()
         this.reconcileDerivedToolWork()
     }
