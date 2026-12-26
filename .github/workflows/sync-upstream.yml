@@ -17,6 +17,7 @@ jobs:
             contents: read
         outputs:
             candidate: ${{ steps.merge.outputs.candidate }}
+            skipped: ${{ steps.merge.outputs.skipped }}
         steps:
             - uses: actions/checkout@v4
               with:
@@ -40,7 +41,12 @@ jobs:
                   gh api --paginate 'repos/tiann/hapi/pulls?state=open&base=main&per_page=100' \
                     --jq '.[] | select(.user.login == "Nicholasjl" and .head.repo.full_name == "Nicholasjl/hapi" and (.number | IN('"$PERSONAL_PRS"'))) | [.number,.head.sha] | @tsv' \
                     | sort -n > "$RUNNER_TEMP/prs"
-                  bash .github/scripts/personal-sync.sh https://github.com/tiann/hapi.git "$RUNNER_TEMP/prs"
+                  bash .github/scripts/personal-sync.sh https://github.com/tiann/hapi.git "$RUNNER_TEMP/prs" "$RUNNER_TEMP/skipped"
+                  if [[ -s $RUNNER_TEMP/skipped ]]; then
+                      cut -f1 "$RUNNER_TEMP/skipped" | uniq | sed 's/.*/::warning::Skipped conflicting PR #&/'
+                      delimiter="skipped-$(openssl rand -hex 8)"
+                      { echo "skipped<<$delimiter"; cat "$RUNNER_TEMP/skipped"; echo "$delimiter"; } >> "$GITHUB_OUTPUT"
+                  fi
                   candidate=$(git rev-parse HEAD)
                   if [[ $candidate != "$base" ]]; then
                       git branch sync-candidate "$candidate"
@@ -53,6 +59,22 @@ jobs:
                   name: sync-candidate
                   path: ${{ runner.temp }}/candidate.bundle
                   retention-days: 1
+
+    report:
+        needs: prepare
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            issues: write
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+            - name: Report skipped PRs
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  SKIPPED: ${{ needs.prepare.outputs.skipped }}
+              run: bash .github/scripts/report-sync-skips.sh
 
     test:
         needs: prepare
