@@ -486,6 +486,8 @@ export class SyncEngine {
         private readonly io: Server,
         rpcRegistry: RpcRegistry,
         sseManager: SSEManager,
+        /** Resolves once earlier writes survive the loss of this hub. Absent for a single hub. */
+        confirmWrites?: () => Promise<void>
     ) {
         this.eventPublisher = new EventPublisher(sseManager, (event) => this.resolveNamespace(event))
         this.sessionCache = new SessionCache(store, this.eventPublisher, {
@@ -527,14 +529,15 @@ export class SyncEngine {
                 if (!dataDir) return false
                 const settings = await readSettingsOrThrowCached(getSettingsFile(dataDir))
                 return settings.translateInputByDefault === true
-            }
+            },
+            confirmWrites
         )
         this.titleSuggestionService = createTitleSuggestionService(store)
         this.automaticTitleSuggestionService = new AutomaticTitleSuggestionService(
             this.sessionCache,
             this.titleSuggestionService
         )
-        this.rpcGateway = new RpcGateway(io, rpcRegistry)
+        this.rpcGateway = new RpcGateway(io, rpcRegistry, confirmWrites)
         this.sessionCache.closeTurnsLeftOpen()
         this.reloadAll()
         this.inactivityTimer = setInterval(() => this.expireInactive(), 5_000)

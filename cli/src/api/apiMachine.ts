@@ -2,6 +2,7 @@
  * WebSocket client for machine/runner communication with hapi-hub
  */
 
+import { followNewestHub } from './hubTerm'
 import { io, type Socket } from 'socket.io-client'
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -907,7 +908,9 @@ export class ApiMachineClient {
             this.stopKeepAlive()
         })
 
+        const isNewestHub = followNewestHub(this.socket)
         this.socket.on('rpc-request', async (data: { method: string; params: string; requestId?: string }, callback: (response: string) => void) => {
+            if (!isNewestHub()) return
             callback(await this.rpcHandlerManager.handleRequest(data))
         })
 

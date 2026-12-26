@@ -1,3 +1,4 @@
+import { recordReplicatedFile } from '../ha/replicatedFiles'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -62,6 +63,7 @@ export async function getOrCreateJsonFile<T>(options: {
     }
 
     await writeFile(options.filePath, options.writeValue(generated), { mode: fileMode })
+    recordReplicatedFile(options.filePath)
     await chmod(options.filePath, fileMode).catch(() => {})
     return { value: generated, created: true }
 }

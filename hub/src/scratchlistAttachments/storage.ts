@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
+import { recordReplicatedFile } from '../ha/replicatedFiles'
 import type { ScratchlistAttachmentMetadata } from '@hapi/protocol'
 import {
     toHubScratchlistAttachmentPath,
@@ -65,6 +66,7 @@ export async function writeScratchlistAttachmentFile(
     const filePath = resolveScratchlistStoragePath(hapiHome, storageKey)
     await mkdir(join(filePath, '..'), { recursive: true })
     await writeFile(filePath, buffer)
+    recordReplicatedFile(filePath)
     return {
         id: attachmentId,
         filename: sanitizeFilename(filename),
@@ -98,6 +100,7 @@ export async function deleteScratchlistAttachmentFile(
     const filePath = resolveScratchlistStoragePath(hapiHome, storageKey)
     try {
         await rm(filePath, { force: true })
+        recordReplicatedFile(filePath)
         return true
     } catch {
         return false
@@ -155,7 +158,9 @@ export async function moveScratchlistAttachmentFilesForSession(
                 await rm(oldPath, { force: true })
             } else {
                 await rename(oldPath, newPath)
+                recordReplicatedFile(newPath)
             }
+            recordReplicatedFile(oldPath)
         } catch {
             // best effort — still rewrite metadata so quota/resolve use the new id
         }
@@ -178,6 +183,7 @@ export async function deleteScratchlistSessionAttachmentDir(
     )
     try {
         await rm(dir, { recursive: true, force: true })
+        recordReplicatedFile(dir)
     } catch {
         // best effort
     }
@@ -327,6 +333,7 @@ export async function deleteScratchlistAttachmentById(
         const match = names.find((name) => name.startsWith(prefix))
         if (!match) return false
         await rm(join(dir, match), { force: true })
+        recordReplicatedFile(join(dir, match))
         return true
     } catch {
         return false

@@ -70,7 +70,8 @@ const messageSchema = z.object({
     // entry's own `timestamp`. Only honored for agent messages (no localId);
     // see addMessage in messages.ts.
     createdAt: z.number().optional(),
-    legacyGeneratedImageId: z.string().regex(/^[a-f0-9]{64}$/).optional()
+    legacyGeneratedImageId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    outbox: z.object({ id: z.uuid(), n: z.number().int().positive() }).optional()
 })
 
 const updateMetadataSchema = z.object({
@@ -170,13 +171,18 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         }
     })
 
-    socket.on('message', (data: unknown) => {
+    socket.on('message', (data: unknown, acknowledge?: unknown) => {
+        handleMessage(data)
+        if (typeof acknowledge === 'function') acknowledge()
+    })
+
+    const handleMessage = (data: unknown): void => {
         const parsed = messageSchema.safeParse(data)
         if (!parsed.success) {
             return
         }
 
-        const { sid, localId, createdAt, legacyGeneratedImageId } = parsed.data
+        const { sid, localId, createdAt, legacyGeneratedImageId, outbox } = parsed.data
         const raw = parsed.data.message
 
         const content = typeof raw === 'string'
@@ -195,6 +201,10 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
             return
         }
         const session = sessionAccess.value
+
+        if (outbox && store.outboxCursors.hasReceived(sid, outbox)) {
+            return
+        }
 
         if (isRedundantGoalStatusEventContent(content)) {
             return
@@ -217,9 +227,12 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
         // that re-emit by message id, harmlessly: only user rows reach a
         // consumer there (onUserMessage), agent rows do not.
         const callId = getToolCallId(content)
-        const stored = callId !== null && !wasStored
-            ? store.messages.upsertToolCallMessage(sid, content, callId, localId, createdAt)
-            : store.messages.addMessageSweepingLiveSnapshots(sid, content, localId, undefined, createdAt)
+        const stored = store.runInTransaction(() => {
+            if (outbox) store.outboxCursors.advance(sid, outbox)
+            return callId !== null && !wasStored
+                ? store.messages.upsertToolCallMessage(sid, content, callId, localId, createdAt)
+                : store.messages.addMessageSweepingLiveSnapshots(sid, content, localId, undefined, createdAt)
+        })
         const msg = stored.message
         // A merged row keeps its first snapshot's createdAt for stable
         // ordering, but derived todo/team versions must strictly advance
@@ -378,7 +391,7 @@ export function registerSessionHandlers(socket: CliSocketWithData, deps: Session
                 ...(msg.contentRevision ? { contentRevision: msg.contentRevision } : {})
             }
         })
-    })
+    }
 
     const handleUpdateMetadata: UpdateMetadataHandler = (data, cb) => {
         // The acknowledgement is the client's to send; one that leaves it out must not take the hub down.

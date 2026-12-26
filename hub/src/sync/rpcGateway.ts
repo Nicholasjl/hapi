@@ -177,7 +177,8 @@ export type RpcUsageQueryResult = UsageQueryResult
 export class RpcGateway {
     constructor(
         private readonly io: Server,
-        private readonly rpcRegistry: RpcRegistry
+        private readonly rpcRegistry: RpcRegistry,
+        private readonly confirmWrites?: () => Promise<void>
     ) {
     }
 
@@ -935,6 +936,9 @@ export class RpcGateway {
     }
 
     private async rpcCall(method: string, params: unknown, timeoutMs: number = DEFAULT_RPC_TIMEOUT_MS, signal?: AbortSignal, isAllowedTarget?: (socket: Socket) => boolean): Promise<unknown> {
+        // A command must not run on behalf of state that a failover would lose.
+        if (this.confirmWrites) await this.confirmWrites()
+
         const socketId = this.rpcRegistry.getSocketIdForMethod(method)
         if (!socketId) {
             throw new RpcTargetMissingError(method, 'handler-not-registered')

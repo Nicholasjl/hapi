@@ -1,5 +1,5 @@
 import { Server as Engine } from '@socket.io/bun-engine'
-import { Server, type DefaultEventsMap } from 'socket.io'
+import { Server, type DefaultEventsMap, type Socket } from 'socket.io'
 import { jwtVerify } from 'jose'
 import { z } from 'zod'
 import type { Store } from '../store'
@@ -33,10 +33,35 @@ function resolveEnvNumber(name: string, fallback: number): number {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
 }
 
+/**
+ * Hold every acknowledgement to a CLI until the writes behind it survive the
+ * loss of this hub. If that fails the connection is dropped without an answer,
+ * and the CLI repeats the request after it reconnects.
+ */
+function acknowledgeOnceConfirmed(socket: Socket, confirmWrites: () => Promise<void>): void {
+    socket.use((packet, next) => {
+        const acknowledge: unknown = packet[packet.length - 1]
+        if (typeof acknowledge === 'function') {
+            packet[packet.length - 1] = (...response: unknown[]) => {
+                confirmWrites().then(
+                    () => acknowledge(...response),
+                    (error) => {
+                        console.error('[HA] Dropping a CLI connection, its request could not be confirmed:', error)
+                        socket.conn.close()
+                    }
+                )
+            }
+        }
+        next()
+    })
+}
+
 export type SocketServerDeps = {
     store: Store
     jwtSecret: Uint8Array
     corsOrigins?: string[]
+    /** Present when this hub is the primary of a cluster. */
+    cluster?: { id: string; term: number; confirmWrites: () => Promise<void> }
     getSession?: (sessionId: string) => { active: boolean; namespace: string } | null
     onWebappEvent?: (event: SyncEvent) => void
     onSessionAlive?: (payload: { sid: string; time: number; thinking?: boolean; mode?: 'local' | 'remote' }) => void
@@ -125,6 +150,13 @@ export function createSocketServer(deps: SocketServerDeps): {
         socket.data.namespace = parsedToken.namespace
         next()
     })
+    if (deps.cluster) {
+        const { id: clusterId, term, confirmWrites } = deps.cluster
+        cliNs.on('connection', (socket) => {
+            acknowledgeOnceConfirmed(socket, confirmWrites)
+            socket.emit('hub-cluster', { clusterId, term })
+        })
+    }
     cliNs.on('connection', (socket) => registerCliHandlers(socket as CliSocketWithData, {
         io,
         store: deps.store,

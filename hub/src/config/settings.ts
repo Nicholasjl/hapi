@@ -3,6 +3,7 @@ import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { withSettingsFileLock } from '@hapi/protocol/settingsFileLock'
+import { recordReplicatedFile } from '../ha/replicatedFiles'
 
 export interface Settings {
     machineId?: string
@@ -348,6 +349,7 @@ async function writeSettingsUnlocked(settingsFile: string, settings: Settings): 
     }
     // Write-through: hot readers see this immediately without a disk read.
     defaultSettingsReadCache.refreshAfterWrite(settingsFile, settings)
+    recordReplicatedFile(settingsFile)
 }
 
 /**

@@ -38,6 +38,8 @@ const commandMap = new Map<string, () => Promise<CommandDefinition>>([
     ['mcp-proxy', async () => (await import('./mcpProxy')).mcpProxyCommand],
     ['hub', async () => (await import('./hub')).hubCommand],
     ['server', async () => ({ ...(await import('./hub')).hubCommand, name: 'server' })],
+    ['hub-cluster', async () => (await import('./hubCluster')).hubClusterCommand],
+    ['hub-gateway', async () => (await import('./hubCluster')).hubGatewayCommand],
     ['hook-forwarder', async () => (await import('./hookForwarder')).hookForwarderCommand],
     ['doctor', async () => (await import('./doctor')).doctorCommand],
     ['resume', async () => (await import('./resume')).resumeCommand],

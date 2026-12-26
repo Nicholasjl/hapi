@@ -134,6 +134,8 @@ type PendingOutboundEvent = {
 }
 
 import { SESSION_KEEP_ALIVE_INTERVAL_MS } from './keepAlive'
+import { HubOutbox } from './hubOutbox'
+import { followNewestHub } from './hubTerm'
 
 export { SESSION_KEEP_ALIVE_INTERVAL_MS }
 const MAX_PENDING_DROPPABLE_EVENTS = 256
@@ -213,6 +215,7 @@ export class ApiSessionClient extends EventEmitter {
     private pendingMessageCallback: ((message: UserMessage, localId?: string) => void) | null = null
     private cancelQueuedMessageCallback: ((localId: string) => QueueCancelResult | Promise<QueueCancelResult>) | null = null
     private retryQueuedMessageCallback: ((localId: string) => boolean | Promise<boolean>) | null = null
+    private readonly outbox: HubOutbox
     private readonly incomingFilter = new IncomingMessageFilter()
     private reconciledRewindOperationId: string | undefined
     // truncateFromLocalId of the Claude rewind intent last seen in metadata.
@@ -308,6 +311,9 @@ export class ApiSessionClient extends EventEmitter {
             ...buildSocketIoExtraHeaderOptions()
         })
 
+        this.outbox = new HubOutbox(this.socket)
+        const isNewestHub = followNewestHub(this.socket, () => this.outbox.enable())
+
         this.terminalManager = new TerminalManager({
             sessionId: this.sessionId,
             getSessionPath: () => this.metadata?.path ?? null,
@@ -319,6 +325,7 @@ export class ApiSessionClient extends EventEmitter {
 
         this.socket.on('connect', () => {
             logger.debug('Socket connected successfully')
+            this.outbox.resend()
             this.emit('connection-start')
             this.awaitingMaterializedConnection = false
             this.rpcHandlerManager.onSocketConnect(this.socket)
@@ -357,6 +364,7 @@ if (isReconnect) {
         })
 
         this.socket.on('rpc-request', async (data: { method: string; params: string; requestId?: string }, callback: (response: string) => void) => {
+            if (!isNewestHub()) return
             callback(await this.rpcHandlerManager.handleRequest(data))
         })
 
@@ -450,7 +458,7 @@ if (isReconnect) {
 
         this.socket.on('update', async (data: Update, ack?: (response: { removed: boolean; inFlight?: boolean; indeterminate?: boolean; accepted?: boolean; consumed?: boolean }) => void) => {
             try {
-                if (!data.body) return
+                if (!data.body || !isNewestHub()) return
 
                 if (data.body.t === 'new-message') {
                     this.handleIncomingMessage(data.body.message)
@@ -1204,7 +1212,7 @@ if (isReconnect) {
         }
 
         this.emitOrQueue(() => {
-            this.socket.emit('message', {
+            this.outbox.sendMessage({
                 sid: this.sessionId,
                 message: content,
                 ...(createdAt !== undefined ? { createdAt } : {})
@@ -1240,12 +1248,12 @@ if (isReconnect) {
         }
 
         this.emitOrQueue(() => {
-            this.socket.emit('message', {
+            this.outbox.sendMessage({
                 sid: this.sessionId,
                 message: content,
                 localId
             })
-            if (localId) this.socket.emit('messages-consumed', { sid: this.sessionId, localIds: [localId] })
+            if (localId) this.outbox.sendMessagesConsumed({ sid: this.sessionId, localIds: [localId] })
         })
         this.notifyUserActivity()
     }
@@ -1270,13 +1278,13 @@ if (isReconnect) {
             }
         }
         this.emitOrQueue(() => {
-            this.socket.emit('message', {
+            this.outbox.sendMessage({
                 sid: this.sessionId,
                 message: content,
                 localId,
                 ...(options?.legacyGeneratedImageId ? { legacyGeneratedImageId: options.legacyGeneratedImageId } : {})
             })
-            if (localId) this.socket.emit('messages-consumed', { sid: this.sessionId, localIds: [localId] })
+            if (localId) this.outbox.sendMessagesConsumed({ sid: this.sessionId, localIds: [localId] })
         })
     }
 
@@ -1331,7 +1339,7 @@ if (isReconnect) {
         }
 
         this.emitOrQueue(() => {
-            this.socket.emit('message', {
+            this.outbox.sendMessage({
                 sid: this.sessionId,
                 message: content,
                 ...(options?.localId ? { localId: options.localId } : {})
@@ -1530,7 +1538,7 @@ if (isReconnect) {
             this.pendingConsumptionReceipts.set(claimId, { promise, wake })
             return promise
         }
-        this.emitOrQueue(() => this.socket.emit('messages-consumed', payload))
+        this.emitOrQueue(() => this.outbox.sendMessagesConsumed(payload))
     }
 
     /** Persist the durable pre-dispatch/restore state with a hub ACK. */

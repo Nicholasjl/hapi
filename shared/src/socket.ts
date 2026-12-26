@@ -233,7 +233,14 @@ export type MachineUpdateStateAck = {
     runnerState: unknown | null
 }
 
+/** Position of a message in one CLI process's outgoing sequence. A hub cluster uses it to ignore repeats. */
+export type OutboxPosition = { id: string; n: number }
+
+/** Sent on connect by a hub that belongs to a cluster. */
+export type HubClusterHello = { clusterId: string; term: number }
+
 export interface ServerToClientEvents {
+    'hub-cluster': (data: HubClusterHello) => void
     update: (data: Update, ack?: (response: CancelQueuedMessageAck & { accepted?: boolean }) => void) => void
     'rpc-request': (data: { method: string; params: string; requestId?: string }, callback: (response: string) => void) => void
     'rpc-cancel': (data: { requestId: string }) => void
@@ -260,7 +267,11 @@ export interface ClientToServerEvents {
     // legacyGeneratedImageId: optional pre-PR memory-only generated-image ID
     // so replay can compare-and-swap a legacy transcript reference to its
     // content-addressed snapshot ID without rebinding already-migrated rows.
-    message: (data: { sid: string; message: unknown; localId?: string; createdAt?: number; legacyGeneratedImageId?: string }) => void
+    // ack: a hub cluster answers once the message survives the loss of one hub.
+    message: (
+        data: { sid: string; message: unknown; localId?: string; createdAt?: number; legacyGeneratedImageId?: string; outbox?: OutboxPosition },
+        ack?: () => void
+    ) => void
     'session-alive': (data: {
         sid: string
         time: number

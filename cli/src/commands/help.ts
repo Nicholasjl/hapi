@@ -23,6 +23,8 @@ Commands:
   hapi codex-desktop setup   Automatically sync ChatGPT Codex sessions on macOS
   hapi hub [--relay]         Start the API + web hub
   hapi server                Alias for hapi hub
+  hapi hub-cluster           Show or switch the primary of a hub cluster
+  hapi hub-gateway           Forward a local port to the cluster's primary hub
   hapi runner                Manage the background runner
   hapi doctor                Run diagnostics and troubleshooting
   hapi ping-peer             List peers or message another session

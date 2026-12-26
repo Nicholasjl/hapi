@@ -387,6 +387,8 @@ export function createWebApp(options: {
     relayMode?: boolean
     officialWebUrl?: string
     hubId?: string
+    confirmWrites?: () => Promise<void>
+    clusterTerm?: number
 }): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
 
@@ -469,12 +471,29 @@ export function createWebApp(options: {
             ...(webBuildId ? { webBuildId } : {}),
             protocolVersion: PROTOCOL_VERSION,
             ...(options.hubId ? { hubId: options.hubId } : {}),
+            ...(options.clusterTerm !== undefined ? { clusterTerm: options.clusterTerm } : {}),
             capabilities: {
                 workGraph: true,
                 titleSuggestion: readTitleProviderConfig() !== null
             }
         })
     })
+
+    const { confirmWrites } = options
+    if (confirmWrites) {
+        app.use('*', async (c, next) => {
+            await next()
+            const isRead = c.req.method === 'GET' || c.req.method === 'HEAD' || c.req.method === 'OPTIONS'
+            // An agent acts on what its CLI reads, so that must survive a failover as well.
+            if (isRead && !c.req.path.startsWith('/cli/')) return
+            try {
+                await confirmWrites()
+            } catch (error) {
+                console.error('[HA] Request could not be confirmed:', error)
+                c.res = c.json({ error: 'The hub cluster could not confirm this change', code: 'write_unconfirmed' }, 503)
+            }
+        })
+    }
 
     app.route('/cli', createCliRoutes(options.getSyncEngine))
 
@@ -690,6 +709,8 @@ export async function startWebServer(options: {
     relayMode?: boolean
     officialWebUrl?: string
     hubId?: string
+    confirmWrites?: () => Promise<void>
+    clusterTerm?: number
 }): Promise<BunServer<WebSocketData>> {
     const isCompiled = isBunCompiled()
     const embeddedAssetMap = isCompiled ? await loadEmbeddedAssetMap() : null
@@ -704,7 +725,9 @@ export async function startWebServer(options: {
         embeddedAssetMap,
         relayMode: options.relayMode,
         officialWebUrl: options.officialWebUrl,
-        hubId: options.hubId
+        hubId: options.hubId,
+        confirmWrites: options.confirmWrites,
+        clusterTerm: options.clusterTerm
     })
 
     const configuration = getConfiguration()
