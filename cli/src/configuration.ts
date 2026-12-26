@@ -70,8 +70,19 @@ export function resolveHapiHomeDir(env: NodeJS.ProcessEnv = process.env): string
     return join(homedir(), '.hapi')
 }
 
+function normalizeDirectUrl(url: string | undefined): string | null {
+    const trimmed = url?.trim().replace(/\/+$/, '')
+    if (!trimmed) return null
+    if (!/^https?:\/\//.test(trimmed)) {
+        console.warn('[WARN] The direct hub URL must start with http:// or https://. Ignoring value.')
+        return null
+    }
+    return trimmed
+}
+
 class Configuration {
     private _apiUrl: string
+    private _apiDirectUrl: string | null
     private _cliApiToken: string
     private _extraHeaders: Record<string, string>
     public readonly isRunnerProcess: boolean
@@ -90,6 +101,7 @@ class Configuration {
     constructor() {
         // Server configuration
         this._apiUrl = process.env.HAPI_API_URL || 'http://localhost:3006'
+        this._apiDirectUrl = normalizeDirectUrl(process.env.HAPI_API_DIRECT_URL)
         this._cliApiToken = process.env.CLI_API_TOKEN || ''
         this._extraHeaders = parseExtraHeaders(process.env.HAPI_EXTRA_HEADERS_JSON)
 
@@ -125,6 +137,15 @@ class Configuration {
 
     _setApiUrl(url: string): void {
         this._apiUrl = url
+    }
+
+    /** Faster address of the same hub, used by sessions while it works. */
+    get apiDirectUrl(): string | null {
+        return this._apiDirectUrl === this._apiUrl ? null : this._apiDirectUrl
+    }
+
+    _setApiDirectUrl(url: string | undefined): void {
+        this._apiDirectUrl = normalizeDirectUrl(url)
     }
 
     get cliApiToken(): string {

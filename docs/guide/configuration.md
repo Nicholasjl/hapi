@@ -280,6 +280,7 @@ machine that connects to a hub.
 | `CLI_API_TOKEN` | `cliApiToken` | Prompted on first interactive run | Access token, optionally with `:<namespace>`. Saved by `hapi auth login`. Non-interactive runs fail if it is missing. |
 | `HAPI_EXTRA_HEADERS_JSON` | `extraHeaders` | – | JSON object of extra headers for CLI → hub HTTP and WebSocket requests, for example an access-proxy cookie. |
 | `HAPI_HOME` | – | `~/.hapi` | Data directory. Use one per namespace when a machine serves several. |
+| `HAPI_API_DIRECT_URL` | `apiDirectUrl` | – | Faster address of the **same** hub (for example its LAN or home address). Sessions use it while it works and `HAPI_API_URL` otherwise, and return to it when idle. The machine connection keeps using `HAPI_API_URL`. |
 | `HAPI_API_FALLBACK_URLS` | – | – | Comma-separated alternative URLs for the **same** hub (for example LAN and tunnel addresses). The machine connection rotates to the next URL after repeated connect failures and retries the primary after 30 minutes. |
 | `HAPI_API_FAILOVER_AFTER` | – | `5` | Consecutive connect failures before rotating to the next URL. |
 | `HAPI_HOSTNAME` | – | OS host name | Host name reported for the machine and its sessions. |

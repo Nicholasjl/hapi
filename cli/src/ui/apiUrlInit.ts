@@ -18,13 +18,20 @@ export type ApiUrlSource = 'env' | 'settings' | 'default'
  * Must be called before any API operations
  */
 export async function initializeApiUrl(): Promise<ApiUrlSource> {
+    const settings = await readSettings()
+
+    // The saved direct URL belongs to the saved hub, so an override to another hub must not use it.
+    const savedUrl = settings.apiUrl || settings.serverUrl
+    if (!process.env.HAPI_API_DIRECT_URL && savedUrl && (process.env.HAPI_API_URL || savedUrl) === savedUrl) {
+        configuration._setApiDirectUrl(settings.apiDirectUrl)
+    }
+
     // 1. Environment variable has highest priority (allows temporary override)
     if (process.env.HAPI_API_URL) {
         return 'env'
     }
 
-    // 2. Read from settings file (new name first, then legacy)
-    const settings = await readSettings()
+    // 2. Settings file (new name first, then legacy)
     if (settings.apiUrl) {
         configuration._setApiUrl(settings.apiUrl)
         return 'settings'
